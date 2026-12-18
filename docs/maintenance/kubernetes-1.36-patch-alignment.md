@@ -105,18 +105,25 @@ External Secrets, Velero, and application probe baseline. It rehearses worker
 server-side drains. It refreshes APT metadata and exercises disposable SQL
 transactions. Establishing package holds is an intentional preflight action;
 package versions and workload configuration are preserved.
-Resolve reported blockers before approving execution. The complete run repeats
-preflight automatically and records baseline workload and PVC identities.
+Resolve reported blockers before approving execution. Apply mode normally repeats
+preflight. When the immediately preceding validation-only run succeeded using
+the same inventory and reviewed policy, explicitly pass
+`jb_k8s_preflight_completed=true` to omit the repeated initial full preflight.
+This is an operator acknowledgment of successful preflight for the approved
+execution window. Apply still reads the current control-plane configuration and
+captures workload and PVC identities before making changes. Every worker retains
+its own package, drain, storage and recovery checks.
 
 After approving the exact revision and policy, run the entire serial procedure:
 
 ```sh
-uv run ansible-playbook -i cluster.yaml playbooks/upgrade-kubernetes-patch.yaml -e @/absolute/path/reviewed-policy.yaml -e jb_k8s_apply=true -e jb_k8s_local_backup_dir=/absolute/private/backup/path
+uv run ansible-playbook -i cluster.yaml playbooks/upgrade-kubernetes-patch.yaml -e @/absolute/path/reviewed-policy.yaml -e jb_k8s_apply=true -e jb_k8s_preflight_completed=true -e jb_k8s_local_backup_dir=/absolute/private/backup/path
 ```
 
 There are no per-node prompts. The playbook:
 
-1. Refreshes preflight, captures and validates the off-host recovery backup, and
+1. Completes or reuses the successful preflight, captures and validates the
+   off-host recovery backup, and
    proves RBD provisioning, DNS, same-volume remount and snapshot restore on an
    ARM64 and AMD64 worker. It persists the existing API audiences in kubeadm
    ClusterConfiguration while preserving other arguments. Kubeadm plan and
