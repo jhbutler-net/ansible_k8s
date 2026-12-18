@@ -15,6 +15,7 @@ This file captures high-signal, repository-specific facts that an AI agent might
 ## 🗃️ Kubernetes Management
 *   **K8s Upgrade Cycle:** When bumping the cluster version, you must update three things in `playbooks/install_upgrade-kubernetes.yaml` simultaneously: add the new minor-version apt repo, mark the previous repo absent, and bump the pinned `kubelet=`, `kubeadm=`, and `kubectl=` versions.
 *   **Package State:** Maintain the `dpkg --set-selections hold`/unhold cycle for K8s packages during upgrades.
+*   **Component Tooling:** Prefer version-matched container images for Kubernetes-specific components and their supporting tools (e.g., etcd, CoreDNS). Reuse the deployed component image, pinned by digest when available, for diagnostics and recovery. Keep host-installed `kubeadm`, `kubelet`, and `kubectl` on the pinned Kubernetes APT repository.
 *   **Operational Gotcha (K8s Upgrade):** The `kubeadm upgrade node` task in `playbooks/install_upgrade-kubernetes.yaml` must maintain `ignore_errors: true` because non-zero exit codes are expected without halting the overall upgrade flow.
 *   **Future Refactoring (Containerd):** The Containerd configuration in `playbooks/install_upgrade-kubernetes.yaml` uses shell/sed. This step should be refactored to use Jinja2 templates for improved idempotency.
 

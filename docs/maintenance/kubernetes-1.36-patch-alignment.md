@@ -28,9 +28,16 @@ all documented prerequisites and the selected policies are satisfied.
   existing owner SSH credentials, the locked `uv` environment and owner
   `/etc/kubernetes/admin.conf` on the master. Confirm that the admin configuration
   and inventory target TinyDev. Execute the full inventory without `--limit`.
-- Install/check compatible `etcdctl` and `etcdutl` on the master for the
-  running etcd minor; see [etcd recovery](https://etcd.io/docs/v3.6/op-guide/recovery/).
-  `python3`, `kubectl`, `curl`, `tar` and package tooling must be usable there.
+- Check `ctr` can access containerd's `k8s.io` namespace on the master.
+  The validation and recovery tools run in temporary containers from the exact
+  cached digest of the running etcd image. The expected current image is
+  `registry.k8s.io/etcd:3.6.8-0`; preflight checks both tool versions against the
+  live member. Host package installations are unnecessary. The online client
+  receives host networking and read-only mounts of the healthcheck credentials;
+  offline snapshot verification and restore only mount the backup directory.
+  Record the image digest and keep it available for recovery. See
+  [etcd recovery](https://etcd.io/docs/v3.6/op-guide/recovery/).
+  `python3`, `kubectl`, `ctr`, `curl`, `tar` and package tooling must be usable there.
   Supply a private absolute off-host directory outside the Git checkout with
   enough disk for the protected etcd/config archive. The playbook validates
   etcd endpoint health, member state and alarms, snapshots, performs an offline
