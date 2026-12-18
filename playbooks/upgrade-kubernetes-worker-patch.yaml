@@ -1,0 +1,132 @@
+---
+- name: Align Kubernetes workers one at a time after control-plane validation
+  hosts: patch-workers
+  serial: 1
+  any_errors_fatal: true
+  order: inventory
+  gather_facts: true
+  vars_files:
+    - vars/k8s.yaml
+    - vars/k8s-patch.yaml
+  tasks:
+    - name: Execute approved patch run
+      when: jb_k8s_apply | bool
+      block:
+        - name: Require successful preflight and control-plane recovery from this run
+          ansible.builtin.assert:
+            that:
+              - hostvars[jb_drain_host].jb_k8s_preflight_passed | default(false) | bool
+              - hostvars[jb_drain_host].jb_k8s_master_validated | default(false) | bool
+            fail_msg: Run the complete upgrade-kubernetes-patch.yaml playbook against the reviewed inventory.
+
+        - name: Recheck target host package versions and holds
+          ansible.builtin.include_tasks: tasks/k8s-patch-package-preflight.yaml
+
+        - name: Validate cluster and workload-specific drain prerequisites
+          become: true
+          become_user: root
+          ansible.builtin.script:
+            cmd: >-
+              ../scripts/kubernetes-patch-gate.py before --node {{ inventory_hostname | quote }} --config {{ jb_k8s_gate_config | to_json | quote }}
+              --baseline {{ hostvars[jb_drain_host].jb_k8s_baseline_path | quote }}
+            executable: /usr/bin/python3
+          delegate_to: "{{ jb_drain_host }}"
+          changed_when: false
+
+        - name: Cordon the selected worker
+          become: true
+          become_user: root
+          ansible.builtin.command: kubectl --kubeconfig=/etc/kubernetes/admin.conf cordon {{ inventory_hostname }}
+          delegate_to: "{{ jb_drain_host }}"
+          changed_when: true
+
+        - name: Verify final placement, PDBs and Ceph safe-to-stop after cordon
+          become: true
+          become_user: root
+          ansible.builtin.script:
+            cmd: >-
+              ../scripts/kubernetes-patch-gate.py drain --node {{ inventory_hostname | quote }} --config {{ jb_k8s_gate_config | to_json | quote }}
+            executable: /usr/bin/python3
+          delegate_to: "{{ jb_drain_host }}"
+          changed_when: false
+
+        - name: Rehearse server-side eviction after cordon
+          become: true
+          become_user: root
+          ansible.builtin.command: >-
+            kubectl --kubeconfig=/etc/kubernetes/admin.conf drain {{ inventory_hostname }}
+            --ignore-daemonsets --delete-emptydir-data --dry-run=server --timeout=2m
+          delegate_to: "{{ jb_drain_host }}"
+          changed_when: false
+
+        - name: Drain using the normal Eviction API, with approved emptyDir discard
+          become: true
+          become_user: root
+          ansible.builtin.command: >-
+            kubectl --kubeconfig=/etc/kubernetes/admin.conf drain {{ inventory_hostname }}
+            --ignore-daemonsets --delete-emptydir-data --timeout=30m
+          delegate_to: "{{ jb_drain_host }}"
+          changed_when: true
+
+        - name: Read pods still placed on the target worker
+          become: true
+          become_user: root
+          ansible.builtin.command: >-
+            kubectl --kubeconfig=/etc/kubernetes/admin.conf get pods -A --field-selector spec.nodeName={{ inventory_hostname }} -o json
+          delegate_to: "{{ jb_drain_host }}"
+          register: jb_k8s_node_pods
+          changed_when: false
+
+        - name: Reject remaining nonterminal ordinary pods
+          ansible.builtin.assert:
+            that:
+              - >-
+                item.status.phase in ['Succeeded', 'Failed'] or
+                (item.metadata.ownerReferences | default([]) | selectattr('kind', 'equalto', 'DaemonSet') | list | length > 0)
+                or 'kubernetes.io/config.mirror' in (item.metadata.annotations | default({}))
+            fail_msg: "Drain is incomplete: {{ item.metadata.namespace }}/{{ item.metadata.name }}"
+          loop: "{{ (jb_k8s_node_pods.stdout | from_json)['items'] }}"
+          loop_control:
+            label: "{{ item.metadata.namespace }}/{{ item.metadata.name }}"
+
+        - name: Upgrade kubeadm and Kubernetes packages on the selected worker
+          ansible.builtin.include_tasks: tasks/k8s-patch-packages.yaml
+
+        - name: Uncordon only after package and node readiness checks passed
+          become: true
+          become_user: root
+          ansible.builtin.command: kubectl --kubeconfig=/etc/kubernetes/admin.conf uncordon {{ inventory_hostname }}
+          delegate_to: "{{ jb_drain_host }}"
+          changed_when: true
+
+        - name: Verify cluster, network, database and storage recovery
+          become: true
+          become_user: root
+          ansible.builtin.script:
+            cmd: >-
+              ../scripts/kubernetes-patch-gate.py after --node {{ inventory_hostname | quote }} --config {{ jb_k8s_gate_config | to_json | quote }}
+              --baseline {{ hostvars[jb_drain_host].jb_k8s_baseline_path | quote }}
+            executable: /usr/bin/python3
+          delegate_to: "{{ jb_drain_host }}"
+          changed_when: false
+
+        - name: Exercise RBD provision, remount and snapshot recovery on upgraded worker
+          become: true
+          become_user: root
+          ansible.builtin.script:
+            cmd: >-
+              ../scripts/kubernetes-patch-gate.py canary --node {{ inventory_hostname | quote }}
+            executable: /usr/bin/python3
+          delegate_to: "{{ jb_drain_host }}"
+          changed_when: true
+
+        - name: Recheck recovery after storage validation before advancing
+          become: true
+          become_user: root
+          ansible.builtin.script:
+            cmd: >-
+              ../scripts/kubernetes-patch-gate.py after --node {{ inventory_hostname | quote }} --config {{ jb_k8s_gate_config | to_json | quote }}
+              --baseline {{ hostvars[jb_drain_host].jb_k8s_baseline_path | quote }}
+            executable: /usr/bin/python3
+          delegate_to: "{{ jb_drain_host }}"
+          changed_when: false

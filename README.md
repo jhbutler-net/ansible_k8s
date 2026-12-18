@@ -31,3 +31,13 @@ kubectl --namespace hermes-agent auth can-i \
   --as=system:serviceaccount:hermes-agent:hermes-agent get pods
 kubectl --namespace hermes-agent get pods
 ```
+
+## Kubernetes 1.36 patch maintenance
+
+The [TinyDev 1.36.8 alignment runbook](docs/maintenance/kubernetes-1.36-patch-alignment.md)
+records the current baseline, control-plane recovery prerequisites, worker order,
+operator approval gates and post-stage service, network and storage verification.
+Use the unified `playbooks/upgrade-kubernetes-patch.yaml` entrypoint. It runs
+all preflight checks and then the control-plane and serial worker stages under
+one prior operator approval, stopping on failure. See the runbook for policy,
+off-host backup destination, preflight-only and approved apply commands.
