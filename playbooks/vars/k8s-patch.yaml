@@ -1,0 +1,72 @@
+---
+# Approval inputs are supplied once at invocation, after reviewing preflight.
+jb_k8s_apply: false
+jb_k8s_backup_max_age_hours: 168
+jb_k8s_max_osd_utilization_percent: 80
+# The operator explicitly accepted planned downtime for these five singletons.
+jb_k8s_singleton_databases:
+  - postgres/postgres-grafana
+  - postgres/postgres-argo
+  - rag-service-ns/postgres-rag
+  - tinydev-auth/oauth-db
+  - job-scraper/job-scraper-postgres
+jb_k8s_accepted_downtime:
+  - postgres/Cluster/postgres-grafana
+  - postgres/Cluster/postgres-argo
+  - rag-service-ns/Cluster/postgres-rag
+  - tinydev-auth/Cluster/oauth-db
+  - job-scraper/Cluster/job-scraper-postgres
+# CNPG's internal emptyDir is separate from its persistent PGDATA PVC.
+jb_k8s_accepted_emptydir:
+  - postgres/Cluster/postgres-grafana
+  - postgres/Cluster/postgres-argo
+  - rag-service-ns/Cluster/postgres-rag
+  - tinydev-auth/Cluster/oauth-db
+  - job-scraper/Cluster/job-scraper-postgres
+jb_k8s_backup_schedule: weekly-full-bup
+jb_k8s_verified_restore: velero-post119-recovery
+jb_k8s_backup_timeout_seconds: 14400
+jb_k8s_canary_workers:
+  - k8s-worker2
+  - k8s-worker7
+jb_k8s_accepted_ceph_warnings: []
+jb_k8s_ceph_command:
+  - kubectl
+  - --kubeconfig=/etc/kubernetes/admin.conf
+  - exec
+  - -n
+  - rook-ceph
+  - deployment/rook-ceph-tools
+  - --
+  - ceph
+jb_k8s_expected_bgp_peers: 5
+jb_k8s_gateway_probes:
+  - resolve: on.jhbutler.info:443:192.168.86.1
+    url: https://on.jhbutler.info/test
+  - resolve: test.tinydev.build:443:192.168.86.3
+    url: https://test.tinydev.build/
+jb_k8s_service_probes: []
+jb_k8s_packages:
+  - kubeadm
+  - kubelet
+  - kubectl
+jb_k8s_target_version: "v{{ jb_k8s_package_version.split('-')[0] }}"
+jb_k8s_gate_config:
+  nodes: "{{ groups['masters'] + groups['workers'] }}"
+  workers: "{{ groups['workers'] }}"
+  target: "{{ jb_k8s_target_version }}"
+  minor_prefix: "v{{ jb_k8s_install_version }}."
+  singleton_databases: "{{ jb_k8s_singleton_databases }}"
+  accepted_downtime: "{{ jb_k8s_accepted_downtime }}"
+  accepted_emptydir: "{{ jb_k8s_accepted_emptydir }}"
+  accepted_ceph_warnings: "{{ jb_k8s_accepted_ceph_warnings }}"
+  ceph_command: "{{ jb_k8s_ceph_command }}"
+  expected_bgp_peers: "{{ jb_k8s_expected_bgp_peers | int }}"
+  gateway_probes: "{{ jb_k8s_gateway_probes }}"
+  service_probes: "{{ jb_k8s_service_probes }}"
+  backup_schedule: "{{ jb_k8s_backup_schedule }}"
+  verified_restore: "{{ jb_k8s_verified_restore }}"
+  backup_timeout_seconds: "{{ jb_k8s_backup_timeout_seconds | int }}"
+  canary_workers: "{{ jb_k8s_canary_workers }}"
+  max_backup_age_hours: "{{ jb_k8s_backup_max_age_hours | int }}"
+  max_osd_utilization_percent: "{{ jb_k8s_max_osd_utilization_percent | int }}"

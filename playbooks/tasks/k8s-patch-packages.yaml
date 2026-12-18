@@ -1,0 +1,115 @@
+---
+- name: Upgrade packages in kubeadm order
+  become: true
+  become_user: root
+  block:
+    - name: Unhold Kubernetes packages
+      ansible.builtin.dpkg_selections:
+        name: "{{ item }}"
+        selection: install
+      loop: "{{ jb_k8s_packages }}"
+
+    - name: Upgrade kubeadm first
+      ansible.builtin.apt:
+        name: "kubeadm={{ jb_k8s_package_version }}"
+        state: present
+
+    - name: Confirm kubeadm version
+      ansible.builtin.command: kubeadm version -o short
+      register: jb_k8s_kubeadm_version
+      changed_when: false
+      failed_when: jb_k8s_kubeadm_version.stdout != jb_k8s_target_version
+
+    - name: Review kubeadm control-plane plan
+      ansible.builtin.command: kubeadm upgrade plan {{ jb_k8s_target_version }}
+      changed_when: false
+      when:
+        - inventory_hostname in groups['masters']
+        - (jb_k8s_api_version.stdout | from_json).serverVersion.gitVersion != jb_k8s_target_version
+
+    - name: Rehearse kubeadm control-plane upgrade
+      ansible.builtin.command: kubeadm upgrade apply {{ jb_k8s_target_version }} --dry-run --yes
+      changed_when: false
+      when:
+        - inventory_hostname in groups['masters']
+        - (jb_k8s_api_version.stdout | from_json).serverVersion.gitVersion != jb_k8s_target_version
+
+    - name: Apply kubeadm control-plane patch
+      ansible.builtin.command: kubeadm upgrade apply {{ jb_k8s_target_version }} --yes
+      changed_when: true
+      when:
+        - inventory_hostname in groups['masters']
+        - (jb_k8s_api_version.stdout | from_json).serverVersion.gitVersion != jb_k8s_target_version
+
+    - name: Apply kubeadm worker configuration
+      ansible.builtin.command: kubeadm upgrade node
+      changed_when: true
+      when: inventory_hostname in groups['workers']
+
+    - name: Align kubelet and kubectl
+      ansible.builtin.apt:
+        name:
+          - "kubelet={{ jb_k8s_package_version }}"
+          - "kubectl={{ jb_k8s_package_version }}"
+        state: present
+
+    - name: Restart kubelet and reload systemd
+      ansible.builtin.systemd_service:
+        name: kubelet
+        daemon_reload: true
+        state: restarted
+  always:
+    - name: Reapply all Kubernetes package holds
+      ansible.builtin.dpkg_selections:
+        name: "{{ item }}"
+        selection: hold
+      loop: "{{ jb_k8s_packages }}"
+
+- name: Confirm installed Kubernetes package versions
+  ansible.builtin.command:
+    argv:
+      - dpkg-query
+      - -W
+      - -f=${Version}
+      - "{{ item }}"
+    expand_argument_vars: false
+  changed_when: false
+  register: jb_k8s_installed
+  failed_when: jb_k8s_installed.stdout != jb_k8s_package_version
+  loop: "{{ jb_k8s_packages }}"
+
+- name: Confirm package holds after upgrade
+  ansible.builtin.command: apt-mark showhold
+  changed_when: false
+  register: jb_k8s_holds
+  failed_when: jb_k8s_packages | difference(jb_k8s_holds.stdout_lines) | length != 0
+
+- name: Gather system service facts
+  ansible.builtin.service_facts:
+
+- name: Check runtime and kubelet services after upgrade
+  ansible.builtin.assert:
+    that: ansible_facts.services[item].state == 'running'
+  loop:
+    - containerd.service
+    - kubelet.service
+
+- name: Wait for kubelet to report target version
+  become: true
+  become_user: root
+  ansible.builtin.command: >-
+    kubectl --kubeconfig=/etc/kubernetes/admin.conf get node {{ inventory_hostname }} -o jsonpath={.status.nodeInfo.kubeletVersion}
+  delegate_to: "{{ jb_drain_host }}"
+  register: jb_k8s_reported_version
+  changed_when: false
+  retries: 60
+  delay: 5
+  until: jb_k8s_reported_version.rc == 0 and jb_k8s_reported_version.stdout == jb_k8s_target_version
+
+- name: Wait for node readiness
+  become: true
+  become_user: root
+  ansible.builtin.command: >-
+    kubectl --kubeconfig=/etc/kubernetes/admin.conf wait --for=condition=Ready node/{{ inventory_hostname }} --timeout=10m
+  delegate_to: "{{ jb_drain_host }}"
+  changed_when: false

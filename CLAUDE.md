@@ -72,7 +72,7 @@ uv run ansible-playbook -i cluster.yaml playbooks/<playbook>.yaml
 - [playbooks/wireguard.yaml](playbooks/wireguard.yaml) — installs Wireguard locally (config TODO).
 - [playbooks/wsl-manager.yaml](playbooks/wsl-manager.yaml), [playbooks/wsl-php-dev.yaml](playbooks/wsl-php-dev.yaml) — dev-environment provisioning.
 - [playbooks/playbook.yaml](playbooks/playbook.yaml) — **pure smoke test** (ping workers). Not load-bearing.
-- [playbooks/upgrade-kubeadm-master.yaml](playbooks/upgrade-kubeadm-master.yaml) — **draft / not currently used**. Master upgrades are performed manually because there is only one control-plane node and the blast radius of a failed kubeadm upgrade is too high for full automation. Treat this file as a future-expansion placeholder; do not rely on it being current. Note it is pinned to k8s 1.30 and uses an older containerd config approach, both of which would need to be reconciled with [install_upgrade-kubernetes.yaml](playbooks/install_upgrade-kubernetes.yaml) before it could be used.
+- [playbooks/upgrade-kubeadm-master.yaml](playbooks/upgrade-kubeadm-master.yaml) — **draft / not currently used**. For the current same-minor TinyDev upgrade, the separate `upgrade-kubernetes-patch.yaml` playbook owns the master and serial worker stages after operator approval. Treat this file as a future-expansion placeholder; do not rely on it being current. Note it is pinned to k8s 1.30 and uses an older containerd config approach, both of which would need to be reconciled with [install_upgrade-kubernetes.yaml](playbooks/install_upgrade-kubernetes.yaml) before it could be used.
 
 Templates live in [playbooks/templates/](playbooks/templates/); vars files in [playbooks/vars/](playbooks/vars/).
 

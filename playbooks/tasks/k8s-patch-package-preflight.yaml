@@ -1,0 +1,69 @@
+---
+- name: Verify host architecture and operating system
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['distribution'] == 'Ubuntu'
+      - ansible_facts['distribution_release'] == 'noble'
+      - ansible_facts['architecture'] in ['x86_64', 'aarch64']
+    fail_msg: This patch alignment was scoped to the current Noble AMD64 and ARM64 fleet.
+
+- name: Refresh host package indexes  # noqa command-instead-of-module
+  become: true
+  become_user: root
+  ansible.builtin.command: apt-get update --error-on=any
+  changed_when: false
+
+- name: Confirm exact target package availability
+  ansible.builtin.command: apt-cache madison {{ item }}
+  changed_when: false
+  register: jb_k8s_available
+  failed_when: >-
+    jb_k8s_available.rc != 0 or
+    not (jb_k8s_available.stdout is search('\|\s*' ~ (jb_k8s_package_version | regex_escape) ~ '\s*\|'))
+  loop: "{{ jb_k8s_packages }}"
+
+- name: Check installed packages are on the approved minor and at or below target
+  ansible.builtin.command:
+    argv:
+      - dpkg-query
+      - -W
+      - -f=${Version}
+      - "{{ item }}"
+    expand_argument_vars: false
+  register: jb_k8s_installed
+  changed_when: false
+  failed_when: >-
+    jb_k8s_installed.rc != 0 or
+    not jb_k8s_installed.stdout.startswith(jb_k8s_install_version ~ '.') or
+    not (jb_k8s_installed.stdout.split('-')[0] is version(jb_k8s_package_version.split('-')[0], '<='))
+  loop: "{{ jb_k8s_packages }}"
+
+- name: Read held packages
+  ansible.builtin.command: apt-mark showhold
+  changed_when: false
+  register: jb_k8s_holds
+
+- name: Confirm Kubernetes packages are held
+  ansible.builtin.assert:
+    that: jb_k8s_packages | difference(jb_k8s_holds.stdout_lines) | length == 0
+    fail_msg: All Kubernetes packages must be held before the patch run.
+
+- name: Gather system service facts
+  ansible.builtin.service_facts:
+
+- name: Check containerd and kubelet service health
+  ansible.builtin.assert:
+    that: ansible_facts.services[item].state == 'running'
+  loop:
+    - containerd.service
+    - kubelet.service
+
+- name: Check free space and inodes on root and runtime filesystems
+  ansible.builtin.command: >-
+    python3 -c 'import os,sys; s=os.statvfs(sys.argv[1]); assert s.f_bavail*s.f_frsize >= 2147483648 and s.f_favail >= 10000'
+    {{ item }}
+  changed_when: false
+  loop:
+    - /
+    - /var/lib/containerd
+    - /var/lib/kubelet

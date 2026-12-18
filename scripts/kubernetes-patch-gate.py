@@ -1,0 +1,1066 @@
+#!/usr/bin/env python3
+"""Owner-side validation for the serial TinyDev Kubernetes patch rollout."""
+
+import argparse
+import datetime as dt
+import json
+import os
+from decimal import Decimal
+import re
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from urllib.parse import urlencode
+
+KUBE = ["kubectl", "--kubeconfig=/etc/kubernetes/admin.conf"]
+ETCD_ENV = {
+    **os.environ,
+    "ETCDCTL_ENDPOINTS": "https://127.0.0.1:2379",
+    "ETCDCTL_CACERT": "/etc/kubernetes/pki/etcd/ca.crt",
+    "ETCDCTL_CERT": "/etc/kubernetes/pki/etcd/healthcheck-client.crt",
+    "ETCDCTL_KEY": "/etc/kubernetes/pki/etcd/healthcheck-client.key",
+}
+CANARY_IMAGE = "docker.io/library/busybox:1.37.0@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028"
+
+
+class GateError(RuntimeError):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise GateError(message)
+
+
+def run(argv, *, timeout=90, env=None, payload=None):
+    result = subprocess.run(
+        argv,
+        input=payload,
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+        env=env,
+        check=False,
+    )
+    if result.returncode:
+        # Avoid echoing arbitrary stdout (it can include sensitive API data).
+        raise GateError(
+            f"{argv[0]} {argv[1] if len(argv) > 1 else ''} failed ({result.returncode}): {result.stderr.strip()[:500]}"
+        )
+    return result.stdout.strip()
+
+
+def kube(*args, **kwargs):
+    return run([*KUBE, *args], **kwargs)
+
+
+def items(resource, namespace=None):
+    scope = ["-n", namespace] if namespace else ["-A"]
+    return json.loads(kube("get", resource, *scope, "-o", "json"))["items"]
+
+
+def identity(obj):
+    metadata = obj["metadata"]
+    return f"{metadata.get('namespace', '_cluster')}/{metadata['name']}"
+
+
+def ready(obj, condition="Ready"):
+    return any(
+        c["type"] == condition and c["status"] == "True"
+        for c in obj.get("status", {}).get("conditions", [])
+    )
+
+
+def controller(obj):
+    return next(
+        (
+            ref
+            for ref in obj["metadata"].get("ownerReferences", [])
+            if ref.get("controller")
+        ),
+        None,
+    )
+
+
+def matches_selector(labels, selector):
+    if any(
+        labels.get(key) != value
+        for key, value in selector.get("matchLabels", {}).items()
+    ):
+        return False
+    for expression in selector.get("matchExpressions", []):
+        key, op = expression["key"], expression["operator"]
+        values = expression.get("values", [])
+        if op == "In" and labels.get(key) not in values:
+            return False
+        if op == "NotIn" and labels.get(key) in values:
+            return False
+        if op == "Exists" and key not in labels:
+            return False
+        if op == "DoesNotExist" and key in labels:
+            return False
+        require(
+            op in {"In", "NotIn", "Exists", "DoesNotExist"},
+            f"Unsupported PDB selector operator {op}",
+        )
+    return True
+
+
+def evictable_pod(pod):
+    owner = controller(pod)
+    return (
+        pod["status"]["phase"] not in {"Succeeded", "Failed"}
+        and not (owner and owner["kind"] == "DaemonSet")
+        and "kubernetes.io/config.mirror" not in pod["metadata"].get("annotations", {})
+    )
+
+
+def resource_quantity(value):
+    """Parse the Kubernetes CPU/memory quantities used in node and pod requests."""
+    match = re.fullmatch(
+        r"([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))([a-zA-Z]*|[eE][+-]?[0-9]+)",
+        str(value),
+    )
+    require(match, f"Cannot parse resource quantity {value}")
+    number, suffix = match.groups()
+    scales = {
+        "": 1,
+        "n": Decimal("1e-9"),
+        "u": Decimal("1e-6"),
+        "m": Decimal("1e-3"),
+        "k": 1000,
+        "K": 1000,
+        "M": 10**6,
+        "G": 10**9,
+        "T": 10**12,
+        "P": 10**15,
+        "E": 10**18,
+        "Ki": 2**10,
+        "Mi": 2**20,
+        "Gi": 2**30,
+        "Ti": 2**40,
+        "Pi": 2**50,
+        "Ei": 2**60,
+    }
+    if re.fullmatch(r"[eE][+-]?[0-9]+", suffix):
+        return Decimal(number) * Decimal(10) ** int(suffix[1:])
+    require(suffix in scales, f"Unknown resource quantity suffix {suffix}")
+    return Decimal(number) * scales[suffix]
+
+
+def pod_request(pod, resource):
+    def request(container):
+        return resource_quantity(
+            container.get("resources", {}).get("requests", {}).get(resource, 0)
+        )
+
+    spec = pod["spec"]
+    regular = sum((request(container) for container in spec["containers"]), Decimal(0))
+    restartable = Decimal(0)
+    init_peak = Decimal(0)
+    for container in spec.get("initContainers", []):
+        if container.get("restartPolicy") == "Always":
+            restartable += request(container)
+            init_peak = max(init_peak, restartable)
+        else:
+            init_peak = max(init_peak, restartable + request(container))
+    pod_level = resource_quantity(
+        spec.get("resources", {}).get("requests", {}).get(resource, 0)
+    )
+    return max(regular + restartable, init_peak, pod_level) + resource_quantity(
+        spec.get("overhead", {}).get(resource, 0)
+    )
+
+
+def check_request_headroom(nodes, pods, workers):
+    """Reject proven insufficient aggregate N-1 request capacity (scheduler constraints remain separate)."""
+    worker_names = {
+        obj["metadata"]["name"]
+        for obj in nodes
+        if "node-role.kubernetes.io/control-plane"
+        not in obj["metadata"].get("labels", {})
+    }
+    for target in workers:
+        others = worker_names - {target}
+        for resource in ("cpu", "memory"):
+            capacity = sum(
+                (
+                    resource_quantity(obj["status"]["allocatable"][resource])
+                    for obj in nodes
+                    if obj["metadata"]["name"] in others
+                ),
+                Decimal(0),
+            )
+            used = sum(
+                (
+                    pod_request(pod, resource)
+                    for pod in pods
+                    if pod["status"]["phase"] not in {"Succeeded", "Failed"}
+                    and pod["spec"].get("nodeName") in others
+                ),
+                Decimal(0),
+            )
+            movable = sum(
+                (
+                    pod_request(pod, resource)
+                    for pod in pods
+                    if evictable_pod(pod)
+                    and pod["spec"].get("nodeName") == target
+                    and not (
+                        pod["metadata"]["namespace"] == "rook-ceph"
+                        and pod["metadata"].get("labels", {}).get("app")
+                        in {
+                            "rook-ceph-mon",
+                            "rook-ceph-osd",
+                            "rook-ceph-crashcollector",
+                            "rook-ceph-exporter",
+                        }
+                    )
+                ),
+                Decimal(0),
+            )
+            require(
+                used + movable <= capacity,
+                f"Insufficient aggregate {resource} request headroom to drain {target}",
+            )
+
+
+def check_eviction_policy(config, workers, pods, deployments, statefulsets, clusters):
+    """Identify all affected owners, singleton outages, emptyDir and PDB blockers."""
+    replicasets = {identity(rs): rs for rs in items("replicasets")}
+    controllers = {
+        (kind, identity(obj)): obj
+        for kind, group in (
+            ("Deployment", deployments),
+            ("StatefulSet", statefulsets),
+            ("Cluster", clusters),
+        )
+        for obj in group
+    }
+    accepted = set(config["accepted_downtime"])
+    emptydir_accepted = set(config["accepted_emptydir"])
+    pdbs = items("poddisruptionbudgets")
+    errors = set()
+    owner_nodes = {}
+    owner_by_pod = {}
+    for pod in pods:
+        if not evictable_pod(pod):
+            continue
+        ns = pod["metadata"]["namespace"]
+        owner = controller(pod)
+        if owner and owner["kind"] == "ReplicaSet":
+            rs = replicasets.get(f"{ns}/{owner['name']}")
+            owner = controller(rs) if rs else owner
+        key = (
+            f"{ns}/{owner['kind']}/{owner['name']}"
+            if owner
+            else f"{ns}/Pod/{pod['metadata']['name']}"
+        )
+        owner_by_pod[identity(pod)] = (key, owner)
+        owner_nodes.setdefault(key, set()).add(pod["spec"].get("nodeName"))
+    for pod in pods:
+        if (
+            identity(pod) not in owner_by_pod
+            or pod["spec"].get("nodeName") not in workers
+        ):
+            continue
+        key, owner = owner_by_pod[identity(pod)]
+        ns = pod["metadata"]["namespace"]
+        if not owner or owner["kind"] not in {"Deployment", "StatefulSet", "Cluster"}:
+            errors.add(
+                f"Unmanaged or job workload must finish/be resolved before drain: {key}"
+            )
+            continue
+        obj = controllers.get((owner["kind"], f"{ns}/{owner['name']}"))
+        require(obj is not None, f"Cannot establish controller for {key}")
+        replicas = obj["spec"].get(
+            "instances" if owner["kind"] == "Cluster" else "replicas", 1
+        )
+        if (replicas < 2 or len(owner_nodes[key]) < 2) and key not in accepted:
+            errors.add(f"Accept downtime or provide distributed replicas: {key}")
+        if (
+            any("emptyDir" in volume for volume in pod["spec"].get("volumes", []))
+            and key not in emptydir_accepted
+        ):
+            errors.add(f"Review emptyDir discard and list owner: {key}")
+        for pdb in pdbs:
+            if pdb["metadata"]["namespace"] != ns:
+                continue
+            selector = pdb["spec"].get("selector")
+            if selector is not None and matches_selector(
+                pod["metadata"].get("labels", {}), selector
+            ):
+                if pdb.get("status", {}).get("disruptionsAllowed", 0) < 1:
+                    errors.add(f"PDB blocks {key}: {identity(pdb)}")
+    if errors:
+        raise GateError("Eviction prerequisites:\n" + "\n".join(sorted(errors)))
+
+
+def etcd_health():
+    status = json.loads(
+        run(["etcdctl", "endpoint", "status", "-w", "json"], env=ETCD_ENV)
+    )
+    members = json.loads(run(["etcdctl", "member", "list", "-w", "json"], env=ETCD_ENV))
+    require(
+        len(status) == 1 and len(members["members"]) == 1,
+        "Expected one stacked etcd member",
+    )
+    require(not status[0]["Status"].get("errors"), "etcd reports endpoint errors")
+    run(["etcdctl", "endpoint", "health"], env=ETCD_ENV)
+    require(
+        not run(["etcdctl", "alarm", "list"], env=ETCD_ENV), "etcd has active alarms"
+    )
+    server_minor = status[0]["Status"]["version"].split(".")[:2]
+    for tool in ("etcdctl", "etcdutl"):
+        version = run([tool, "version"]).splitlines()[0].split()[-1]
+        require(
+            version.split(".")[:2] == server_minor,
+            f"{tool} version {version} is not compatible with the etcd minor version",
+        )
+
+
+def backup(directory):
+    """Create a private host backup; prove the etcd snapshot is restorable offline."""
+    etcd_health()
+    directory = Path(directory)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+    os.umask(0o077)
+    snapshot = directory / "etcd.db"
+    run(["etcdctl", "snapshot", "save", str(snapshot)], env=ETCD_ENV, timeout=900)
+    run(["etcdutl", "snapshot", "status", str(snapshot), "-w", "json"])
+    with tempfile.TemporaryDirectory(
+        dir=directory, prefix="restore-check-"
+    ) as temporary:
+        restored = Path(temporary) / "data"
+        run(
+            [
+                "etcdutl",
+                "snapshot",
+                "restore",
+                str(snapshot),
+                "--data-dir",
+                str(restored),
+            ],
+            timeout=900,
+        )
+        require(
+            (restored / "member/snap/db").is_file(),
+            "Offline etcd restore did not produce a database",
+        )
+    run(
+        [
+            "tar",
+            "-czf",
+            str(directory / "host-config.tar.gz"),
+            "-C",
+            "/",
+            "etc/kubernetes",
+            "var/lib/kubelet/config.yaml",
+            "var/lib/kubelet/kubeadm-flags.env",
+            "etc/containerd/config.toml",
+        ],
+        timeout=900,
+    )
+    print(
+        "Validated etcd snapshot and offline restore; protected the host configuration."
+    )
+
+
+def ceph(config, *args):
+    return run([*config["ceph_command"], *args])
+
+
+def storage(config, node=None):
+    status = json.loads(ceph(config, "status", "-f", "json"))
+    checks = set(status["health"].get("checks", {}))
+    require(
+        checks <= set(config["accepted_ceph_warnings"]),
+        f"New/unaccepted Ceph warnings: {sorted(checks)}",
+    )
+    require(
+        status["health"]["status"] in {"HEALTH_OK", "HEALTH_WARN"}, "Ceph unhealthy"
+    )
+    monmap = status["monmap"]
+    require(
+        monmap["num_mons"] == 3 and len(status["quorum"]) == 3,
+        "Ceph monitor quorum incomplete",
+    )
+    osds = status["osdmap"]
+    require(
+        osds["num_osds"] == osds["num_up_osds"] == osds["num_in_osds"] == 3,
+        "Ceph OSDs not all up/in",
+    )
+    pgmap = status["pgmap"]
+    require(
+        pgmap["num_pgs"] > 0
+        and all(p["state_name"] == "active+clean" for p in pgmap["pgs_by_state"]),
+        "Ceph PGs not all active+clean",
+    )
+    require(
+        sum(p["count"] for p in pgmap["pgs_by_state"]) == pgmap["num_pgs"],
+        "Ceph PG count mismatch",
+    )
+    osd_df = json.loads(ceph(config, "osd", "df", "-f", "json"))
+    for osd in osd_df["nodes"]:
+        if osd.get("type") == "osd":
+            require(
+                osd["utilization"] < int(config["max_osd_utilization_percent"]),
+                f"OSD {osd['id']} exceeds approved utilization",
+            )
+    if node:
+        osd_ids = []
+        mon_ids = []
+        for pod in items("pods", "rook-ceph"):
+            if (
+                pod["spec"].get("nodeName") != node
+                or pod["status"]["phase"] != "Running"
+            ):
+                continue
+            labels = pod["metadata"].get("labels", {})
+            if labels.get("app") == "rook-ceph-osd":
+                osd_ids.append(labels["ceph-osd-id"])
+            if labels.get("app") == "rook-ceph-mon":
+                mon_ids.append(labels["mon"])
+        if osd_ids:
+            ceph(config, "osd", "ok-to-stop", *sorted(set(osd_ids)))
+        if mon_ids:
+            ceph(config, "mon", "ok-to-stop", *sorted(set(mon_ids)))
+
+
+def velero(config):
+    locations = items("backupstoragelocations.velero.io", "velero")
+    require(
+        locations
+        and all(obj.get("status", {}).get("phase") == "Available" for obj in locations),
+        "Velero backup locations unavailable",
+    )
+    backups = items("backups.velero.io", "velero")
+    restores = items("restores.velero.io", "velero")
+    active = {
+        "New",
+        "InProgress",
+        "WaitingForPluginOperations",
+        "WaitingForPluginOperationsPartiallyFailed",
+        "Finalizing",
+        "FinalizingafterPluginOperations",
+    }
+    require(
+        not any(
+            obj.get("status", {}).get("phase", "New") in active
+            for obj in backups + restores
+        ),
+        "Velero backup or restore currently active",
+    )
+    completed = [
+        obj["status"]["completionTimestamp"]
+        for obj in backups
+        if obj["status"].get("phase") == "Completed"
+        and obj["status"].get("errors", 0) == 0
+        and obj["metadata"]["name"].startswith(config["backup_schedule"] + "-")
+        and obj["status"].get("completionTimestamp")
+    ]
+    require(completed, "No complete Velero backup")
+    latest = max(
+        dt.datetime.fromisoformat(value.replace("Z", "+00:00")) for value in completed
+    )
+    require(
+        dt.datetime.now(dt.timezone.utc) - latest
+        <= dt.timedelta(hours=int(config["max_backup_age_hours"])),
+        "Latest completed Velero backup is older than approved RPO",
+    )
+    require(
+        any(
+            obj["metadata"]["name"] == config["verified_restore"]
+            and obj.get("status", {}).get("phase") == "Completed"
+            and obj["status"].get("errors", 0) == 0
+            for obj in restores
+        ),
+        "Approved application-data restore record is not complete",
+    )
+
+
+def check_singletons(config, clusters):
+    by_name = {identity(obj): obj for obj in clusters}
+    pdbs = items("poddisruptionbudgets")
+    errors = []
+    for name in config["singleton_databases"]:
+        obj = by_name.get(name)
+        if obj is None:
+            errors.append(f"Expected singleton database missing: {name}")
+            continue
+        spec = obj["spec"]
+        if spec.get("instances") != 1 or spec.get("enablePDB") is not False:
+            errors.append(
+                f"Set reviewed owner configuration instances=1, enablePDB=false: {name}"
+            )
+        if spec.get("nodeMaintenanceWindow", {}).get("reusePVC") is False:
+            errors.append(f"Unsafe PVC reuse setting: {name}")
+        ns, cluster = name.split("/", 1)
+        for pdb in pdbs:
+            labels = (pdb["spec"].get("selector") or {}).get("matchLabels", {})
+            if (
+                pdb["metadata"]["namespace"] == ns
+                and labels.get("cnpg.io/cluster") == cluster
+            ):
+                errors.append(f"CNPG has not removed generated PDB: {identity(pdb)}")
+    require(
+        not errors, "Singleton availability policy prerequisites:\n" + "\n".join(errors)
+    )
+
+
+def inventory_baseline(groups, pvcs, baseline_path, phase):
+    """Keep object identities and PVC bindings from the initial approved preflight."""
+    if not baseline_path:
+        return
+    baseline_path = Path(baseline_path)
+    current = {
+        name: sorted(identity(obj) for obj in objects)
+        for name, objects in groups.items()
+    }
+    current["pvcs"] = {
+        identity(obj): [obj["metadata"]["uid"], obj["spec"].get("volumeName")]
+        for obj in pvcs
+    }
+    if phase == "preflight":
+        os.umask(0o077)
+        with baseline_path.open("x") as stream:
+            json.dump(current, stream)
+    else:
+        original = json.loads(baseline_path.read_text())
+        for name in groups:
+            require(
+                set(original[name]) <= set(current[name]),
+                f"Previously healthy {name} missing: {sorted(set(original[name]) - set(current[name]))}",
+            )
+        for name, binding in original["pvcs"].items():
+            require(
+                current["pvcs"].get(name) == binding,
+                f"PVC binding or UID changed: {name}",
+            )
+
+
+def cluster_health(config, phase, node, baseline_path=None):
+    kube("get", "--raw=/readyz?verbose")
+    etcd_health()
+    nodes = items("nodes")
+    require(
+        {obj["metadata"]["name"] for obj in nodes} == set(config["nodes"]),
+        "Live node inventory differs from approved inventory",
+    )
+    for obj in nodes:
+        name = obj["metadata"]["name"]
+        require(ready(obj), f"Node not Ready: {name}")
+        require(not obj["spec"].get("unschedulable"), f"Unexpected cordon: {name}")
+        for condition in ("MemoryPressure", "DiskPressure", "PIDPressure"):
+            require(
+                any(
+                    c["type"] == condition and c["status"] == "False"
+                    for c in obj["status"]["conditions"]
+                ),
+                f"{name}: {condition} not False",
+            )
+        version = obj["status"]["nodeInfo"]["kubeletVersion"]
+        require(
+            version.startswith(config["minor_prefix"]),
+            f"Unexpected kubelet version at {name}: {version}",
+        )
+        if phase == "final" or (phase == "after" and name == node):
+            require(version == config["target"], f"{name} is not aligned to target")
+    if phase != "preflight":
+        version = json.loads(kube("version", "-o", "json"))["serverVersion"][
+            "gitVersion"
+        ]
+        require(version == config["target"], "Control plane not at target")
+    deployments = items("deployments")
+    statefulsets = items("statefulsets")
+    daemonsets = items("daemonsets")
+    clusters = items("clusters.postgresql.cnpg.io")
+    check_singletons(config, clusters)
+    if phase in {"preflight", "before"}:
+        workers = set(config["workers"] if phase == "preflight" else [node])
+        pods = items("pods")
+        check_eviction_policy(
+            config, workers, pods, deployments, statefulsets, clusters
+        )
+        check_request_headroom(nodes, pods, workers)
+    for obj in deployments + statefulsets:
+        desired = obj["spec"].get("replicas", 1)
+        require(
+            obj.get("status", {}).get("readyReplicas", 0) == desired,
+            f"Controller not ready: {identity(obj)}",
+        )
+        require(
+            obj.get("status", {}).get("observedGeneration", 0)
+            >= obj["metadata"]["generation"],
+            f"Stale controller status: {identity(obj)}",
+        )
+    for ds in daemonsets:
+        state = ds["status"]
+        require(
+            state.get("numberReady", 0)
+            == state.get("desiredNumberScheduled", 0)
+            == state.get("updatedNumberScheduled", 0),
+            f"DaemonSet incomplete: {identity(ds)}",
+        )
+    for obj in clusters:
+        require(
+            obj.get("status", {}).get("readyInstances", 0) == obj["spec"]["instances"],
+            f"CNPG Cluster not ready: {identity(obj)}",
+        )
+        primary = obj["status"].get("currentPrimary")
+        require(primary, f"No CNPG primary: {identity(obj)}")
+        result = kube(
+            "exec",
+            "-n",
+            obj["metadata"]["namespace"],
+            primary,
+            "-c",
+            "postgres",
+            "--",
+            "psql",
+            "-U",
+            "postgres",
+            "-d",
+            "postgres",
+            "-Atq",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-c",
+            "BEGIN; CREATE TEMP TABLE jb_patch_probe(v integer); INSERT INTO jb_patch_probe VALUES (1); SELECT v FROM jb_patch_probe; ROLLBACK;",
+        )
+        require(result == "1", f"CNPG read/write probe failed: {identity(obj)}")
+    pvcs = items("persistentvolumeclaims")
+    require(
+        all(obj.get("status", {}).get("phase") == "Bound" for obj in pvcs),
+        "Unbound PVC",
+    )
+    groups = {
+        "deployments": deployments,
+        "statefulsets": statefulsets,
+        "daemonsets": daemonsets,
+        "clusters": clusters,
+    }
+    for resource in (
+        "externalsecrets.external-secrets.io",
+        "secretstores.external-secrets.io",
+        "clustersecretstores.external-secrets.io",
+    ):
+        objects = items(resource)
+        require(
+            objects and all(ready(obj) for obj in objects),
+            f"{resource} readiness failed",
+        )
+        groups[resource] = objects
+    gateways = items("gateways.gateway.networking.k8s.io")
+    routes = items("httproutes.gateway.networking.k8s.io")
+    require(
+        len(gateways) >= 2 and all(ready(obj, "Programmed") for obj in gateways),
+        "Gateway not Programmed",
+    )
+    groups["gateways"] = gateways
+    groups["routes"] = routes
+    for route in routes:
+        parents = route.get("status", {}).get("parents", [])
+        require(
+            parents
+            and all(
+                all(
+                    any(
+                        c["type"] == kind and c["status"] == "True"
+                        for c in parent["conditions"]
+                    )
+                    for kind in ("Accepted", "ResolvedRefs")
+                )
+                for parent in parents
+            ),
+            f"HTTPRoute not ready: {identity(route)}",
+        )
+    peers = [
+        peer
+        for obj in items("ciliumbgpnodeconfigs.cilium.io")
+        for instance in obj.get("status", {}).get("bgpInstances", [])
+        for peer in instance.get("peers", [])
+    ]
+    require(
+        len(peers) == int(config["expected_bgp_peers"])
+        and all(
+            p["peeringState"] == "established"
+            and sum(route.get("advertised", 0) for route in p.get("routeCount", [])) > 0
+            for p in peers
+        ),
+        "BGP sessions or advertisements not established",
+    )
+    for probe in config["gateway_probes"]:
+        run(
+            [
+                "curl",
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--max-time",
+                "20",
+                "--resolve",
+                probe["resolve"],
+                probe["url"],
+            ]
+        )
+    prometheus_path = "/api/v1/namespaces/monitoring/services/http:prometheus-kube-kube-prome-prometheus:9090/proxy/api/v1/query?"
+    query = urlencode({"query": 'up{service="prometheus-kube-kube-state-metrics"}'})
+    metrics = json.loads(kube("get", "--raw=" + prometheus_path + query))
+    series = metrics.get("data", {}).get("result", [])
+    require(
+        metrics.get("status") == "success"
+        and series
+        and all(float(item["value"][1]) == 1 for item in series),
+        "kube-state-metrics Prometheus scrape not healthy",
+    )
+    for command in config["service_probes"]:
+        run(command, timeout=120)
+    if phase == "preflight":
+        for worker in config["workers"]:
+            storage(config, worker)
+    else:
+        storage(config, node if phase == "before" else None)
+    velero(config)
+    inventory_baseline(groups, pvcs, baseline_path, phase)
+    print(f"{phase} validation passed ({node or 'cluster'}).")
+
+
+def create_resource(namespace, manifest):
+    kube("create", "-n", namespace, "-f", "-", payload=json.dumps(manifest))
+
+
+def create_pvc(namespace, name, source=None):
+    spec = {
+        "accessModes": ["ReadWriteOnce"],
+        "storageClassName": "rook-ceph-block",
+        "resources": {"requests": {"storage": "1Gi"}},
+    }
+    if source:
+        spec["dataSource"] = {
+            "name": source,
+            "kind": "VolumeSnapshot",
+            "apiGroup": "snapshot.storage.k8s.io",
+        }
+    create_resource(
+        namespace,
+        {
+            "apiVersion": "v1",
+            "kind": "PersistentVolumeClaim",
+            "metadata": {"name": name},
+            "spec": spec,
+        },
+    )
+
+
+def marker_pod(namespace, node, name, claim, command):
+    create_resource(
+        namespace,
+        {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": name},
+            "spec": {
+                "restartPolicy": "Never",
+                "nodeSelector": {"kubernetes.io/hostname": node},
+                "containers": [
+                    {
+                        "name": "probe",
+                        "image": CANARY_IMAGE,
+                        "command": ["sh", "-ec", command],
+                        "volumeMounts": [{"name": "data", "mountPath": "/data"}],
+                    }
+                ],
+                "volumes": [
+                    {"name": "data", "persistentVolumeClaim": {"claimName": claim}}
+                ],
+            },
+        },
+    )
+    kube(
+        "wait",
+        "-n",
+        namespace,
+        "--for=jsonpath={.status.phase}=Succeeded",
+        f"pod/{name}",
+        "--timeout=15m",
+        timeout=940,
+    )
+    kube(
+        "delete",
+        "pod",
+        name,
+        "-n",
+        namespace,
+        "--wait=true",
+        "--timeout=5m",
+        timeout=330,
+    )
+
+
+def delete_canary(namespace):
+    kube("delete", "namespace", namespace, "--wait=true", "--timeout=10m", timeout=630)
+
+
+def canary(node):
+    """Provision and snapshot a fresh RBD PVC, remount the restored marker on the tested worker."""
+    namespace = f"k8s-patch-canary-{uuid.uuid4().hex[:12]}"
+    kube("create", "namespace", namespace)
+    marker = uuid.uuid4().hex
+    try:
+        create_pvc(namespace, "source")
+        marker_pod(
+            namespace,
+            node,
+            "writer",
+            "source",
+            f"printf %s {marker} > /data/marker; sync; nslookup kubernetes.default.svc.cluster.local",
+        )
+        marker_pod(
+            namespace,
+            node,
+            "remount",
+            "source",
+            f'test "$(cat /data/marker)" = {marker}',
+        )
+        create_resource(
+            namespace,
+            {
+                "apiVersion": "snapshot.storage.k8s.io/v1",
+                "kind": "VolumeSnapshot",
+                "metadata": {"name": "snapshot"},
+                "spec": {
+                    "volumeSnapshotClassName": "csi-rbdplugin-snapclass",
+                    "source": {"persistentVolumeClaimName": "source"},
+                },
+            },
+        )
+        kube(
+            "wait",
+            "-n",
+            namespace,
+            "--for=jsonpath={.status.readyToUse}=true",
+            "volumesnapshot/snapshot",
+            "--timeout=15m",
+            timeout=940,
+        )
+        create_pvc(namespace, "restored", "snapshot")
+        marker_pod(
+            namespace,
+            node,
+            "reader",
+            "restored",
+            f'test "$(cat /data/marker)" = {marker}',
+        )
+    except Exception:
+        print(
+            f"Preserved failed canary namespace {namespace} for diagnosis.",
+            file=sys.stderr,
+        )
+        raise
+    delete_canary(namespace)
+    print(f"RBD provision, remount, DNS and snapshot recovery passed on {node}.")
+
+
+def wait_velero(resource, name, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        obj = json.loads(kube("get", resource, name, "-n", "velero", "-o", "json"))
+        status = obj.get("status", {})
+        phase = status.get("phase", "New")
+        if phase == "Completed":
+            require(
+                status.get("errors", 0) == 0, f"{resource}/{name} completed with errors"
+            )
+            return
+        require(
+            "Failed" not in phase and phase != "Deleting",
+            f"{resource}/{name} reached {phase}",
+        )
+        time.sleep(20)
+    raise GateError(f"{resource}/{name} did not finish before the approved timeout")
+
+
+def final_recovery(config):
+    """Run the configured full backup schedule and restore a known RBD marker in an isolated namespace."""
+    velero(config)
+    suffix = uuid.uuid4().hex[:10]
+    source = f"k8s-patch-source-{suffix}"
+    destination = f"k8s-patch-restored-{suffix}"
+    backup_name = f"{config['backup_schedule']}-k8s-patch-{suffix}"
+    restore_name = f"k8s-patch-restore-{suffix}"
+    kube("create", "namespace", source)
+    marker = uuid.uuid4().hex
+    try:
+        create_pvc(source, "source")
+        marker_pod(
+            source,
+            config["canary_workers"][0],
+            "writer",
+            "source",
+            f"printf %s {marker} > /data/marker; sync",
+        )
+        original_pv = kube(
+            "get", "pvc", "source", "-n", source, "-o", "jsonpath={.spec.volumeName}"
+        )
+        schedule = json.loads(
+            kube(
+                "get",
+                "schedule.velero.io",
+                config["backup_schedule"],
+                "-n",
+                "velero",
+                "-o",
+                "json",
+            )
+        )
+        spec = schedule["spec"]["template"]
+        require(
+            "*" in spec.get("includedNamespaces", [])
+            and source not in spec.get("excludedNamespaces", []),
+            "Full backup schedule excludes the recovery canary",
+        )
+        require(
+            spec.get("snapshotMoveData") is True,
+            "Scheduled backup does not enable CSI data movement",
+        )
+        create_resource(
+            "velero",
+            {
+                "apiVersion": "velero.io/v1",
+                "kind": "Backup",
+                "metadata": {
+                    "name": backup_name,
+                    "labels": {"velero.io/schedule-name": config["backup_schedule"]},
+                },
+                "spec": spec,
+            },
+        )
+        wait_velero(
+            "backup.velero.io", backup_name, int(config["backup_timeout_seconds"])
+        )
+        create_resource(
+            "velero",
+            {
+                "apiVersion": "velero.io/v1",
+                "kind": "Restore",
+                "metadata": {"name": restore_name},
+                "spec": {
+                    "backupName": backup_name,
+                    "includedNamespaces": [source],
+                    "namespaceMapping": {source: destination},
+                    "restorePVs": True,
+                },
+            },
+        )
+        wait_velero(
+            "restore.velero.io", restore_name, int(config["backup_timeout_seconds"])
+        )
+        marker_pod(
+            destination,
+            config["canary_workers"][1],
+            "reader",
+            "source",
+            f'test "$(cat /data/marker)" = {marker}',
+        )
+        restored_pv = kube(
+            "get",
+            "pvc",
+            "source",
+            "-n",
+            destination,
+            "-o",
+            "jsonpath={.spec.volumeName}",
+        )
+        require(
+            original_pv and restored_pv and original_pv != restored_pv,
+            "Velero did not restore to a distinct PVC/PV",
+        )
+    except Exception:
+        print(
+            f"Preserved backup/restore records {backup_name}, {restore_name} and canary namespaces {source}, {destination}",
+            file=sys.stderr,
+        )
+        raise
+    delete_canary(destination)
+    delete_canary(source)
+    print(
+        f"Full backup {backup_name} and isolated cross-architecture data restore {restore_name} completed."
+    )
+
+
+def drain_policy(config, node):
+    obj = json.loads(kube("get", "node", node, "-o", "json"))
+    require(
+        obj["spec"].get("unschedulable"),
+        f"{node} must be cordoned before final drain policy recheck",
+    )
+    pods = items("pods")
+    check_eviction_policy(
+        config,
+        {node},
+        pods,
+        items("deployments"),
+        items("statefulsets"),
+        items("clusters.postgresql.cnpg.io"),
+    )
+    check_request_headroom(items("nodes"), pods, {node})
+    storage(config, node)
+    print(f"Final drain policy and safe-to-stop verified for {node}.")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "phase",
+        choices=[
+            "preflight",
+            "before",
+            "drain",
+            "after",
+            "final",
+            "backup",
+            "canary",
+            "final-recovery",
+        ],
+    )
+    parser.add_argument("--config", default="{}", type=json.loads)
+    parser.add_argument("--node")
+    parser.add_argument("--directory")
+    parser.add_argument("--baseline")
+    args = parser.parse_args()
+    if args.phase == "backup":
+        backup(args.directory)
+    elif args.phase == "canary":
+        canary(args.node)
+    elif args.phase == "drain":
+        drain_policy(args.config, args.node)
+    elif args.phase == "final-recovery":
+        final_recovery(args.config)
+    else:
+        deadline = time.monotonic() + (600 if args.phase in {"after", "final"} else 0)
+        while True:
+            try:
+                cluster_health(args.config, args.phase, args.node, args.baseline)
+                break
+            except GateError as error:
+                if time.monotonic() >= deadline:
+                    raise
+                print(f"Waiting for recovery: {error}", file=sys.stderr)
+                time.sleep(15)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (
+        GateError,
+        subprocess.TimeoutExpired,
+        OSError,
+        KeyError,
+        ValueError,
+    ) as error:
+        sys.exit(f"Kubernetes patch validation stopped: {error}")

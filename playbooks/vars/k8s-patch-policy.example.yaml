@@ -1,0 +1,111 @@
+---
+# REVIEW CANDIDATE. Supply only after reviewing a single approved execution window.
+# Source: current read-only placement; rerun preflight to check drift.
+# Singleton downtime includes the five CNPG policy decisions already made.
+jb_k8s_accepted_downtime:
+  - argo-workflows/Deployment/argo-workflows-server
+  - argo-workflows/Deployment/argo-workflows-workflow-controller
+  - argocd/Deployment/argocd-applicationset-controller
+  - argocd/Deployment/argocd-redis
+  - argocd/Deployment/argocd-repo-server
+  - argocd/Deployment/argocd-server
+  - argocd/StatefulSet/argocd-application-controller
+  - blogedit/Deployment/editor-blog-editor
+  - cert-manager/Deployment/cert-manager
+  - cert-manager/Deployment/cert-manager-cainjector
+  - cert-manager/Deployment/cert-manager-webhook
+  - cnpg-system/Deployment/cnpg-cloudnative-pg
+  - codex-triage-bridge/Deployment/codex-triage-bridge
+  - default/Deployment/nfs-subdir-external-provisioner
+  - external-secrets/Deployment/external-secrets
+  - external-secrets/Deployment/external-secrets-cert-controller
+  - external-secrets/Deployment/external-secrets-webhook
+  - gateway/Deployment/routing-test
+  - hermes-agent/StatefulSet/hermes-agent
+  - hermes-playground/Deployment/emdash
+  - hermes-playground/Deployment/nginx-works
+  - job-scraper/Cluster/job-scraper-postgres
+  - kube-system/Deployment/hubble-relay
+  - kube-system/Deployment/hubble-ui
+  - mariadb/StatefulSet/mariadb
+  - matomo/Deployment/matomo
+  - monitoring/Deployment/grafana
+  - monitoring/Deployment/grafana-mcp
+  - monitoring/Deployment/grafana-mcp-streamable-http
+  - monitoring/Deployment/grafana-mcp-streamable-http-local
+  - monitoring/Deployment/grafana-mp
+  - monitoring/Deployment/loki-gateway
+  - monitoring/Deployment/prometheus-kube-kube-prome-operator
+  - monitoring/Deployment/prometheus-kube-kube-state-metrics
+  - monitoring/StatefulSet/alertmanager-prometheus-kube-kube-prome-alertmanager
+  - monitoring/StatefulSet/loki
+  - monitoring/StatefulSet/loki-chunks-cache
+  - monitoring/StatefulSet/loki-results-cache
+  - monitoring/StatefulSet/prometheus-prometheus-kube-kube-prome-prometheus
+  - nginx-test/StatefulSet/sandbox
+  - onepassword-connect/Deployment/onepassword-connect
+  - playground-iv/Deployment/chat-agent
+  - postgres/Cluster/postgres-argo
+  - postgres/Cluster/postgres-grafana
+  - rag-service-ns/Cluster/postgres-rag
+  - rook-ceph/Deployment/ceph-csi-controller-manager
+  - rook-ceph/Deployment/rook-ceph-crashcollector-k8s-worker3
+  - rook-ceph/Deployment/rook-ceph-crashcollector-k8s-worker6
+  - rook-ceph/Deployment/rook-ceph-crashcollector-k8s-worker7
+  - rook-ceph/Deployment/rook-ceph-crashcollector-k8s-worker8
+  - rook-ceph/Deployment/rook-ceph-exporter-k8s-worker3
+  - rook-ceph/Deployment/rook-ceph-exporter-k8s-worker6
+  - rook-ceph/Deployment/rook-ceph-exporter-k8s-worker7
+  - rook-ceph/Deployment/rook-ceph-exporter-k8s-worker8
+  - rook-ceph/Deployment/rook-ceph-mgr-a
+  - rook-ceph/Deployment/rook-ceph-mon-j
+  - rook-ceph/Deployment/rook-ceph-mon-k
+  - rook-ceph/Deployment/rook-ceph-mon-l
+  - rook-ceph/Deployment/rook-ceph-operator
+  - rook-ceph/Deployment/rook-ceph-osd-0
+  - rook-ceph/Deployment/rook-ceph-osd-1
+  - rook-ceph/Deployment/rook-ceph-osd-2
+  - rook-ceph/Deployment/rook-ceph-rgw-rook-ceph-store-a
+  - tinydev-auth/Cluster/oauth-db
+  - tinydev-auth/Deployment/oauth-provider
+  - velero/Deployment/velero
+  - wikijs/Deployment/wikijs
+
+# Review ephemeral volume loss: Prometheus/Alertmanager hold live local metrics/alert state.
+jb_k8s_accepted_emptydir:
+  - argo-workflows/Deployment/argo-workflows-server
+  - argocd/Deployment/argocd-applicationset-controller
+  - argocd/Deployment/argocd-repo-server
+  - argocd/Deployment/argocd-server
+  - argocd/StatefulSet/argocd-application-controller
+  - cnpg-system/Deployment/cnpg-cloudnative-pg
+  - codex-triage-bridge/Deployment/codex-triage-bridge
+  - gateway/Deployment/cloudflared-tinydev
+  - hermes-agent/StatefulSet/hermes-agent
+  - job-scraper/Cluster/job-scraper-postgres
+  - kube-system/Deployment/hubble-relay
+  - kube-system/Deployment/hubble-ui
+  - matomo/Deployment/matomo
+  - monitoring/Deployment/grafana
+  - monitoring/Deployment/loki-gateway
+  - monitoring/StatefulSet/alertmanager-prometheus-kube-kube-prome-alertmanager
+  - monitoring/StatefulSet/loki
+  - monitoring/StatefulSet/prometheus-prometheus-kube-kube-prome-prometheus
+  - onepassword-connect/Deployment/onepassword-connect
+  - postgres/Cluster/postgres-argo
+  - postgres/Cluster/postgres-grafana
+  - rag-service-ns/Cluster/postgres-rag
+  - rook-ceph/Deployment/rook-ceph-mgr-a
+  - rook-ceph/Deployment/rook-ceph-operator
+  - rook-ceph/Deployment/rook-ceph-rgw-rook-ceph-store-a
+  - rook-ceph/Deployment/rook-ceph.cephfs.csi.ceph.com-ctrlplugin
+  - rook-ceph/Deployment/rook-ceph.rbd.csi.ceph.com-ctrlplugin
+  - tinydev-auth/Cluster/oauth-db
+  - tinydev-auth/Deployment/oauth-provider
+  - velero/Deployment/velero
+
+# Existing storage warnings require acknowledgment for the selected patch window.
+jb_k8s_accepted_ceph_warnings:
+  - AUTH_INSECURE_CLIENT_KEY_TYPE
+  - AUTH_INSECURE_KEYS_ALLOWED
+  - AUTH_INSECURE_KEYS_CREATABLE
