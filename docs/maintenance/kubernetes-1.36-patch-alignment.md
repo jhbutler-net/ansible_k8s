@@ -96,7 +96,10 @@ uv run ansible-playbook -i cluster.yaml playbooks/upgrade-kubernetes-patch.yaml 
 This checks host package availability and installed versions, establishes
 the kubeadm, kubelet and kubectl package holds and verifies them, then checks
 service health and free space;
-reads kubeadm configuration and certificate expiration; validates the databases,
+reads kubeadm configuration and validates certificate expiration using its JSON
+`residualTime` field. An absent `super-admin.conf` is expected on a joined
+control-plane node; all other reported certificates and CAs must be present
+and valid. It validates the databases,
 workloads, eviction budgets, all nodes, etcd, Ceph, BGP, Gateways, monitoring,
 External Secrets, Velero, and application probe baseline. It rehearses worker
 server-side drains. It refreshes APT metadata and exercises disposable SQL
