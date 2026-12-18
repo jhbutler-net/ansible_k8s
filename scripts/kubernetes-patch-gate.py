@@ -589,6 +589,44 @@ def inventory_baseline(groups, pvcs, baseline_path, phase):
             )
 
 
+def baseline_groups():
+    return {
+        name: items(resource)
+        for name, resource in {
+            "deployments": "deployments",
+            "statefulsets": "statefulsets",
+            "daemonsets": "daemonsets",
+            "clusters": "clusters.postgresql.cnpg.io",
+            "externalsecrets.external-secrets.io": "externalsecrets.external-secrets.io",
+            "secretstores.external-secrets.io": "secretstores.external-secrets.io",
+            "clustersecretstores.external-secrets.io": "clustersecretstores.external-secrets.io",
+            "gateways": "gateways.gateway.networking.k8s.io",
+            "routes": "httproutes.gateway.networking.k8s.io",
+        }.items()
+    }
+
+
+def capture_baseline(config, baseline_path):
+    """Capture recovery identities without rerunning a completed preflight."""
+    require(baseline_path, "A baseline destination is required")
+    nodes = items("nodes")
+    require(
+        {obj["metadata"]["name"] for obj in nodes} == set(config["nodes"]),
+        "Live node inventory differs from approved inventory",
+    )
+    require(
+        all(ready(obj) and not obj["spec"].get("unschedulable") for obj in nodes),
+        "Node readiness or scheduling state changed since preflight",
+    )
+    pvcs = items("persistentvolumeclaims")
+    require(
+        all(obj.get("status", {}).get("phase") == "Bound" for obj in pvcs),
+        "Unbound PVC",
+    )
+    inventory_baseline(baseline_groups(), pvcs, baseline_path, "preflight")
+    print("Captured current workload and PVC identities after completed preflight.")
+
+
 def cluster_health(config, phase, node, baseline_path=None):
     kube("get", "--raw=/readyz?verbose")
     etcd_health()
@@ -621,10 +659,11 @@ def cluster_health(config, phase, node, baseline_path=None):
             "gitVersion"
         ]
         require(version == config["target"], "Control plane not at target")
-    deployments = items("deployments")
-    statefulsets = items("statefulsets")
-    daemonsets = items("daemonsets")
-    clusters = items("clusters.postgresql.cnpg.io")
+    groups = baseline_groups()
+    deployments = groups["deployments"]
+    statefulsets = groups["statefulsets"]
+    daemonsets = groups["daemonsets"]
+    clusters = groups["clusters"]
     check_singletons(config, clusters)
     if phase in {"preflight", "before"}:
         workers = set(config["workers"] if phase == "preflight" else [node])
@@ -684,31 +723,22 @@ def cluster_health(config, phase, node, baseline_path=None):
         all(obj.get("status", {}).get("phase") == "Bound" for obj in pvcs),
         "Unbound PVC",
     )
-    groups = {
-        "deployments": deployments,
-        "statefulsets": statefulsets,
-        "daemonsets": daemonsets,
-        "clusters": clusters,
-    }
     for resource in (
         "externalsecrets.external-secrets.io",
         "secretstores.external-secrets.io",
         "clustersecretstores.external-secrets.io",
     ):
-        objects = items(resource)
+        objects = groups[resource]
         require(
             objects and all(ready(obj) for obj in objects),
             f"{resource} readiness failed",
         )
-        groups[resource] = objects
-    gateways = items("gateways.gateway.networking.k8s.io")
-    routes = items("httproutes.gateway.networking.k8s.io")
+    gateways = groups["gateways"]
+    routes = groups["routes"]
     require(
         len(gateways) >= 2 and all(ready(obj, "Programmed") for obj in gateways),
         "Gateway not Programmed",
     )
-    groups["gateways"] = gateways
-    groups["routes"] = routes
     for route in routes:
         parents = route.get("status", {}).get("parents", [])
         require(
@@ -1065,6 +1095,7 @@ def main():
         "phase",
         choices=[
             "preflight",
+            "capture",
             "before",
             "drain",
             "after",
@@ -1079,7 +1110,9 @@ def main():
     parser.add_argument("--directory")
     parser.add_argument("--baseline")
     args = parser.parse_args()
-    if args.phase == "backup":
+    if args.phase == "capture":
+        capture_baseline(args.config, args.baseline)
+    elif args.phase == "backup":
         backup(args.directory)
     elif args.phase == "canary":
         canary(args.node)

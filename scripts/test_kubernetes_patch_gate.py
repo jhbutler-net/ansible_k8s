@@ -172,6 +172,37 @@ class PatchGateTests(unittest.TestCase):
         )
         self.assertTrue(gate.matches_selector(labels, {}))
 
+    def test_capture_completed_preflight_baseline(self):
+        node = {
+            "metadata": {"name": "worker1"},
+            "spec": {},
+            "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+        }
+        pvc = {
+            "metadata": {"namespace": "postgres", "name": "db-1", "uid": "original"},
+            "spec": {"volumeName": "pv-1"},
+            "status": {"phase": "Bound"},
+        }
+        resource = {"metadata": {"namespace": "postgres", "name": "db"}}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "baseline.json"
+            def resources(name):
+                if name == "nodes":
+                    return [node]
+                if name == "persistentvolumeclaims":
+                    return [pvc]
+                return [resource]
+            with patch.object(gate, "items", side_effect=resources), patch.object(gate, "run") as run:
+                gate.capture_baseline({"nodes": ["worker1"]}, path)
+                run.assert_not_called()
+                baseline = json.loads(path.read_text())
+                self.assertEqual(baseline["clusters"], ["postgres/db"])
+                self.assertEqual(baseline["pvcs"]["postgres/db-1"], ["original", "pv-1"])
+                self.assertEqual(set(baseline), set(gate.baseline_groups()) | {"pvcs"})
+                with self.assertRaisesRegex(gate.GateError, "inventory differs"):
+                    gate.capture_baseline({"nodes": ["worker2"]}, Path(directory) / "bad.json")
+                self.assertFalse((Path(directory) / "bad.json").exists())
+
     def test_preserve_baseline_pvc_identity_and_workloads(self):
         obj = {"metadata": {"namespace": "postgres", "name": "db"}}
         pvc = {

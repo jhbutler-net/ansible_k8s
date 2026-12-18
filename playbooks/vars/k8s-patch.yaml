@@ -1,6 +1,7 @@
 ---
 # Approval inputs are supplied once at invocation, after reviewing preflight.
 jb_k8s_apply: false
+jb_k8s_preflight_completed: false
 jb_k8s_backup_max_age_hours: 168
 jb_k8s_max_osd_utilization_percent: 80
 # The operator explicitly accepted planned downtime for these five singletons.
