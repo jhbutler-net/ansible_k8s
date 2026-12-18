@@ -16,13 +16,6 @@ import uuid
 from urllib.parse import urlencode
 
 KUBE = ["kubectl", "--kubeconfig=/etc/kubernetes/admin.conf"]
-ETCD_ENV = {
-    **os.environ,
-    "ETCDCTL_ENDPOINTS": "https://127.0.0.1:2379",
-    "ETCDCTL_CACERT": "/etc/kubernetes/pki/etcd/ca.crt",
-    "ETCDCTL_CERT": "/etc/kubernetes/pki/etcd/healthcheck-client.crt",
-    "ETCDCTL_KEY": "/etc/kubernetes/pki/etcd/healthcheck-client.key",
-}
 CANARY_IMAGE = "docker.io/library/busybox:1.37.0@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028"
 
 
@@ -35,14 +28,13 @@ def require(condition, message):
         raise GateError(message)
 
 
-def run(argv, *, timeout=90, env=None, payload=None):
+def run(argv, *, timeout=90, payload=None):
     result = subprocess.run(
         argv,
         input=payload,
         text=True,
         capture_output=True,
         timeout=timeout,
-        env=env,
         check=False,
     )
     if result.returncode:
@@ -299,52 +291,107 @@ def check_eviction_policy(config, workers, pods, deployments, statefulsets, clus
         raise GateError("Eviction prerequisites:\n" + "\n".join(sorted(errors)))
 
 
-def etcd_health():
-    status = json.loads(
-        run(["etcdctl", "endpoint", "status", "-w", "json"], env=ETCD_ENV)
+def etcd_image():
+    """Use the running stacked member's exact, locally cached image."""
+    pods = json.loads(
+        kube("get", "pods", "-n", "kube-system", "-l", "component=etcd", "-o", "json")
+    )["items"]
+    require(len(pods) == 1, "Expected exactly one stacked etcd pod")
+    containers = [
+        container
+        for container in pods[0].get("status", {}).get("containerStatuses", [])
+        if container["name"] == "etcd" and container.get("ready")
+    ]
+    require(len(containers) == 1, "Stacked etcd container is not ready")
+    image = containers[0].get("imageID", "")
+    require(
+        re.fullmatch(r"registry\.k8s\.io/etcd@sha256:[0-9a-f]{64}", image),
+        "Expected the running etcd image to have an immutable registry digest",
     )
-    members = json.loads(run(["etcdctl", "member", "list", "-w", "json"], env=ETCD_ENV))
+    images = run(["ctr", "--namespace", "k8s.io", "images", "ls", "-q"]).splitlines()
+    require(image in images, f"Running etcd digest is not cached by that name: {image}")
+    return image
+
+
+def etcd_tool(image, tool, *args, online=False, directory=None, timeout=90):
+    """Run a disposable client container, mounting only its required host files."""
+    command = [
+        "ctr",
+        "--timeout", f"{timeout}s",
+        "--namespace", "k8s.io",
+        "run", "--rm", "--user", "0:0",
+    ]
+    if online:
+        command.extend(
+            ["--net-host", "--env", "ETCDCTL_ENDPOINTS=https://127.0.0.1:2379"]
+        )
+        for variable, filename in (
+            ("ETCDCTL_CACERT", "ca.crt"),
+            ("ETCDCTL_CERT", "healthcheck-client.crt"),
+            ("ETCDCTL_KEY", "healthcheck-client.key"),
+        ):
+            target = f"/run/etcd-client/{filename}"
+            command.extend(
+                [
+                    "--mount",
+                    f"type=bind,src=/etc/kubernetes/pki/etcd/{filename},dst={target},options=bind:ro",
+                    "--env",
+                    f"{variable}={target}",
+                ]
+            )
+    if directory is not None:
+        command.extend(
+            ["--mount", f"type=bind,src={directory},dst=/backup,options=rbind:rw"]
+        )
+    command.extend([image, f"tinydev-etcd-{uuid.uuid4().hex}", tool, *args])
+    return run(command, timeout=timeout + 30)
+
+
+def etcd_health():
+    image = etcd_image()
+    status = json.loads(
+        etcd_tool(image, "etcdctl", "endpoint", "status", "-w", "json", online=True)
+    )
+    members = json.loads(
+        etcd_tool(image, "etcdctl", "member", "list", "-w", "json", online=True)
+    )
     require(
         len(status) == 1 and len(members["members"]) == 1,
         "Expected one stacked etcd member",
     )
     require(not status[0]["Status"].get("errors"), "etcd reports endpoint errors")
-    run(["etcdctl", "endpoint", "health"], env=ETCD_ENV)
+    etcd_tool(image, "etcdctl", "endpoint", "health", online=True)
     require(
-        not run(["etcdctl", "alarm", "list"], env=ETCD_ENV), "etcd has active alarms"
+        not etcd_tool(image, "etcdctl", "alarm", "list", online=True), "etcd has active alarms"
     )
-    server_minor = status[0]["Status"]["version"].split(".")[:2]
+    server_version = status[0]["Status"]["version"]
     for tool in ("etcdctl", "etcdutl"):
-        version = run([tool, "version"]).splitlines()[0].split()[-1]
-        require(
-            version.split(".")[:2] == server_minor,
-            f"{tool} version {version} is not compatible with the etcd minor version",
-        )
+        version = etcd_tool(image, tool, "version").splitlines()[0].split()[-1]
+        require(version == server_version, f"{tool} {version} does not match etcd {server_version}")
+    return image
 
 
 def backup(directory):
     """Create a private host backup; prove the etcd snapshot is restorable offline."""
-    etcd_health()
+    image = etcd_health()
     directory = Path(directory)
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     os.umask(0o077)
     snapshot = directory / "etcd.db"
-    run(["etcdctl", "snapshot", "save", str(snapshot)], env=ETCD_ENV, timeout=900)
-    run(["etcdutl", "snapshot", "status", str(snapshot), "-w", "json"])
-    with tempfile.TemporaryDirectory(
-        dir=directory, prefix="restore-check-"
-    ) as temporary:
+    etcd_tool(
+        image, "etcdctl", "snapshot", "save", "/backup/etcd.db",
+        online=True, directory=directory, timeout=900,
+    )
+    snapshot.chmod(0o600)
+    etcd_tool(
+        image, "etcdutl", "snapshot", "status", "/backup/etcd.db", "-w", "json",
+        directory=directory,
+    )
+    with tempfile.TemporaryDirectory(dir=directory, prefix="restore-check-") as temporary:
         restored = Path(temporary) / "data"
-        run(
-            [
-                "etcdutl",
-                "snapshot",
-                "restore",
-                str(snapshot),
-                "--data-dir",
-                str(restored),
-            ],
-            timeout=900,
+        etcd_tool(
+            image, "etcdutl", "snapshot", "restore", "/backup/etcd.db", "--data-dir",
+            f"/backup/{Path(temporary).name}/data", directory=directory, timeout=900,
         )
         require(
             (restored / "member/snap/db").is_file(),
@@ -365,7 +412,7 @@ def backup(directory):
         timeout=900,
     )
     print(
-        "Validated etcd snapshot and offline restore; protected the host configuration."
+        f"Validated etcd snapshot and offline restore using {image}; protected the host configuration."
     )
 
 

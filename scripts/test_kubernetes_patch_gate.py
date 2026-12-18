@@ -57,6 +57,42 @@ def pdb():
 
 
 class PatchGateTests(unittest.TestCase):
+    def test_etcd_image_uses_ready_cached_digest(self):
+        image = "registry.k8s.io/etcd@sha256:" + "a" * 64
+        pods = {"items": [{"status": {"containerStatuses": [
+            {"name": "etcd", "ready": True, "imageID": image}
+        ]}}]}
+        with patch.object(gate, "kube", return_value=json.dumps(pods)):
+            with patch.object(gate, "run", return_value=image):
+                self.assertEqual(gate.etcd_image(), image)
+            with patch.object(gate, "run", return_value="registry.k8s.io/etcd:3.6.8-0"):
+                with self.assertRaisesRegex(gate.GateError, "not cached"):
+                    gate.etcd_image()
+
+    def test_online_and_offline_etcd_tools_have_separate_mounts(self):
+        image = "registry.k8s.io/etcd@sha256:" + "a" * 64
+        with patch.object(gate, "run", return_value="ok") as run:
+            gate.etcd_tool(image, "etcdctl", "snapshot", "save", "/backup/etcd.db",
+                           online=True, directory=Path("/var/backups/patch"), timeout=900)
+            online = run.call_args.args[0]
+            self.assertIn("--net-host", online)
+            self.assertIn("--rm", online)
+            self.assertIn(image, online)
+            self.assertIn("etcdctl", online)
+            self.assertIn("/backup/etcd.db", online)
+            mounts = [online[i + 1] for i, arg in enumerate(online) if arg == "--mount"]
+            self.assertEqual(len(mounts), 4)
+            self.assertTrue(all(mount.endswith(":ro") for mount in mounts[:3]))
+            self.assertEqual(mounts[-1], "type=bind,src=/var/backups/patch,dst=/backup,options=rbind:rw")
+            gate.etcd_tool(image, "etcdutl", "snapshot", "restore", "/backup/etcd.db",
+                           "--data-dir", "/backup/restore/data", directory=Path("/var/backups/patch"))
+            offline = run.call_args.args[0]
+            self.assertNotIn("--net-host", offline)
+            self.assertNotIn("--env", offline)
+            self.assertEqual(offline.count("--mount"), 1)
+            self.assertIn("etcdutl", offline)
+            self.assertTrue(all("/var/lib/etcd" not in arg for arg in online + offline))
+
     def test_singleton_requires_disabled_operator_pdb_and_preserved_pvc(self):
         config = {"singleton_databases": ["postgres/db"]}
         with patch.object(gate, "items", return_value=[]):
