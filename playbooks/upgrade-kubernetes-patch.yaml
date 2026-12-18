@@ -81,11 +81,31 @@
           changed_when: false
           register: jb_k8s_certificates
 
+        - name: Parse kubeadm certificate expiration report
+          ansible.builtin.set_fact:
+            jb_k8s_certificate_report: "{{ jb_k8s_certificates.stdout | from_json }}"
+
+        - name: Require certificate and CA entries in kubeadm report
+          ansible.builtin.assert:
+            that:
+              - jb_k8s_certificate_report.kind == 'CertificateExpirationInfo'
+              - jb_k8s_certificate_report.certificates | default([]) | length > 0
+              - jb_k8s_certificate_report.certificateAuthorities | default([]) | length > 0
+
         - name: Verify certificates have not expired
           ansible.builtin.assert:
             that:
-              - (jb_k8s_certificates.stdout | from_json).certificates | selectattr('residualTimeSeconds', 'le', 0) | list | length == 0
-              - (jb_k8s_certificates.stdout | from_json).certificateAuthorities | selectattr('residualTimeSeconds', 'le', 0) | list | length == 0
+              - item.missing is defined and not (item.missing | bool)
+              - item.residualTime is defined and item.residualTime is number
+              - item.residualTime > 0
+            fail_msg: >-
+              Certificate {{ item.name }} is missing, expired or has an invalid residual time:
+              missing={{ item.missing | default('unknown') }}, residualTime={{ item.residualTime | default('unknown') }}.
+          loop: "{{ jb_k8s_certificate_report.certificates + jb_k8s_certificate_report.certificateAuthorities }}"
+          loop_control:
+            label: "{{ item.name }}"
+          # kubeadm generates this optional break-glass kubeconfig only on the init node.
+          when: item.name != 'super-admin.conf' or not (item.missing | default(false) | bool)
 
         - name: Check cluster, Ceph, backup, availability and recovery prerequisites
           ansible.builtin.script:
