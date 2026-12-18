@@ -93,12 +93,15 @@ Run preflight without package installation or Kubernetes upgrade:
 uv run ansible-playbook -i cluster.yaml playbooks/upgrade-kubernetes-patch.yaml -e @/absolute/path/reviewed-policy.yaml
 ```
 
-This checks host package availability and holds, service health and free space;
+This checks host package availability and installed versions, establishes
+the kubeadm, kubelet and kubectl package holds and verifies them, then checks
+service health and free space;
 reads kubeadm configuration and certificate expiration; validates the databases,
 workloads, eviction budgets, all nodes, etcd, Ceph, BGP, Gateways, monitoring,
 External Secrets, Velero, and application probe baseline. It rehearses worker
 server-side drains. It refreshes APT metadata and exercises disposable SQL
-transactions, but performs no upgrade or permanent workload mutation.
+transactions. Establishing package holds is an intentional preflight action;
+package versions and workload configuration are preserved.
 Resolve reported blockers before approving execution. The complete run repeats
 preflight automatically and records baseline workload and PVC identities.
 

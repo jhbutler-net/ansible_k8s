@@ -38,6 +38,14 @@
     not (jb_k8s_installed.stdout.split('-')[0] is version(jb_k8s_package_version.split('-')[0], '<='))
   loop: "{{ jb_k8s_packages }}"
 
+- name: Ensure Kubernetes packages are held
+  become: true
+  become_user: root
+  ansible.builtin.dpkg_selections:
+    name: "{{ item }}"
+    selection: hold
+  loop: "{{ jb_k8s_packages }}"
+
 - name: Read held packages
   ansible.builtin.command: apt-mark showhold
   changed_when: false
@@ -46,7 +54,9 @@
 - name: Confirm Kubernetes packages are held
   ansible.builtin.assert:
     that: jb_k8s_packages | difference(jb_k8s_holds.stdout_lines) | length == 0
-    fail_msg: All Kubernetes packages must be held before the patch run.
+    fail_msg: >-
+      Kubernetes package holds could not be established:
+      {{ jb_k8s_packages | difference(jb_k8s_holds.stdout_lines) | join(', ') }}
 
 - name: Gather system service facts
   ansible.builtin.service_facts:
