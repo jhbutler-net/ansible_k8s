@@ -20,6 +20,16 @@ workers:
       ansible_host: 192.168.88.207
     k8s-worker8:
       ansible_host: 192.168.88.208
+patch-workers:
+  hosts:
+    k8s-worker2:
+    k8s-worker4:
+    k8s-worker1:
+    k8s-worker5:
+    k8s-worker3:
+    k8s-worker7:
+    k8s-worker8:
+    k8s-worker6:
 pi-masters:
   hosts: {}
 pi-workers:
@@ -44,6 +54,8 @@ x64-workers:
       ansible_host: 192.168.88.206
     k8s-worker7:
       ansible_host: 192.168.88.207
+    k8s-worker8:
+      ansible_host: 192.168.88.208
 workers-excl-5:
   hosts:
     k8s-worker1:

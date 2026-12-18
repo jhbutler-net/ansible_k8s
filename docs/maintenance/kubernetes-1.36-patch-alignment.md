@@ -1,0 +1,165 @@
+# TinyDev Kubernetes 1.36.8 patch alignment
+
+Tracking: [BareMetalK8s #385](https://github.com/jhbutler-net/BareMetalK8s/issues/385).
+Future replicated database availability is [#391](https://github.com/jhbutler-net/BareMetalK8s/issues/391).
+
+## Baseline and scope
+
+All nine nodes were Ready on Ubuntu 24.04.5. `k8s-master-amd` and its API,
+scheduler and controller manager were v1.36.0; eight worker kubelets were
+v1.36.6. Official Ubuntu APT indexes contain `kubeadm`, `kubelet` and `kubectl`
+version `1.36.8-1.1` for AMD64 and ARM64. The shared version pin is in
+`playbooks/vars/k8s.yaml`. The routine upgrades only these packages. It preserves
+the single control-plane endpoint, custom API audiences and disabled kube-proxy.
+Read [the upstream kubeadm procedure](https://v1-36.docs.kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-upgrade/).
+
+Joel executes the reviewed playbook using the existing owner SSH and Kubernetes
+admin credentials. One approval covers the complete run and all reviewed inputs.
+The playbook is sequential: all-host and cluster preflight, manual-window
+control-plane operation automated through Ansible, then one worker at a time.
+The `patch-workers` inventory group orders worker2, worker4, worker1, worker5,
+worker3, worker7, worker8 and worker6. It stops on the first failed check and
+never asks for a separate approval between nodes. Initial use is blocked until
+all documented prerequisites and the selected policies are satisfied.
+
+## Before the run
+
+- Review the exact Ansible diff and commit. Use the real `cluster.yaml` and
+  existing owner SSH credentials, the locked `uv` environment and owner
+  `/etc/kubernetes/admin.conf` on the master. Confirm that the admin configuration
+  and inventory target TinyDev. Execute the full inventory without `--limit`.
+- Install/check compatible `etcdctl` and `etcdutl` on the master for the
+  running etcd minor; see [etcd recovery](https://etcd.io/docs/v3.6/op-guide/recovery/).
+  `python3`, `kubectl`, `curl`, `tar` and package tooling must be usable there.
+  Supply a private absolute off-host directory outside the Git checkout with
+  enough disk for the protected etcd/config archive. The playbook validates
+  etcd endpoint health, member state and alarms, snapshots, performs an offline
+  restore check, and fetches the two backup artifacts with checksums under a
+  0700 directory and 0600 artifact permissions.
+- The playbook requires an existing approved Ceph CLI path. The default is the
+  Rook toolbox Deployment in `rook-ceph`; that Deployment was absent at the
+  last read-only inspection. Set `jb_k8s_ceph_command` to the master's verified
+  existing owner-side Ceph command as an argument list or prepare the toolbox
+  through its owning Rook procedure. The playbook will fail if this is unavailable.
+  No Ceph credentials are emitted.
+- Reconcile the four reviewed BareMetalK8s CNPG manifests and the Job Scraper
+  owner configuration for `postgres/postgres-grafana`, `postgres/postgres-argo`,
+  `rag-service-ns/postgres-rag`, `tinydev-auth/oauth-db`, and
+  `job-scraper/job-scraper-postgres`. Joel explicitly selected planned downtime
+  for all five singletons. Their operator-managed setting is `instances: 1`
+  and `enablePDB: false`, preserving PVC reuse. The playbook rejects an
+  unexpected instance count, disabled PVC reuse or remaining generated PDB.
+  Confirm Job Scraper ownership and privately recover the complete Helm release
+  values before adopting its chart change. Do not overwrite live configuration
+  with partial Helm values or directly delete generated PDBs.
+- Review other singleton/colocated workloads and ephemeral data loss in
+  `playbooks/vars/k8s-patch-policy.example.yaml`. This is a candidate list, not
+  an automatic acceptance. MariaDB, Hermes, some monitoring components and
+  other singletons can have outages until they reschedule on another eligible
+  node; Prometheus and Alertmanager use emptyDir state that may be lost. Adjust
+  the approved list or configure workload owners for availability. Confirm
+  spare capacity, storage and scheduling constraints. The playbook checks actual
+  pod placement/PDBs and rejects unidentified downtime, discarded emptyDirs and
+  unfinished ordinary Jobs before a drain. Additional approved application
+  probes can be supplied as command argument lists (`jb_k8s_service_probes`),
+  to be executed as root on the master. No secrets belong in the policy file.
+- Accept the named existing Ceph authentication warnings explicitly in the
+  reviewed policy or resolve them before proceeding. The playbook verifies
+  Ceph quorum, all OSDs up/in, active+clean PGs, utilization and per-node
+  safe-to-stop. Backup `weekly-full-bup` is the default source schedule; latest
+  successful backup age is bounded by `jb_k8s_backup_max_age_hours` (168 by
+  default, review against the selected RPO). The prior accepted OAuth
+  application-data restore `velero-post119-recovery` must remain Complete;
+  supply a different verified restore name if appropriate.
+
+## Run preflight and complete upgrade
+
+Review and copy the policy example and edit it to record accepted downtime and
+emptyDir loss, existing warning acceptance and any additional service probes.
+All approved values are supplied up front. By default the five selected CNPG
+singleton downtime choices are already configured. Keep the example file as a
+review candidate until the full policy is accepted.
+
+Run preflight without package installation or Kubernetes upgrade:
+
+```sh
+uv run ansible-playbook -i cluster.yaml playbooks/upgrade-kubernetes-patch.yaml -e @/absolute/path/reviewed-policy.yaml
+```
+
+This checks host package availability and holds, service health and free space;
+reads kubeadm configuration and certificate expiration; validates the databases,
+workloads, eviction budgets, all nodes, etcd, Ceph, BGP, Gateways, monitoring,
+External Secrets, Velero, and application probe baseline. It rehearses worker
+server-side drains. It refreshes APT metadata and exercises disposable SQL
+transactions, but performs no upgrade or permanent workload mutation.
+Resolve reported blockers before approving execution. The complete run repeats
+preflight automatically and records baseline workload and PVC identities.
+
+After approving the exact revision and policy, run the entire serial procedure:
+
+```sh
+uv run ansible-playbook -i cluster.yaml playbooks/upgrade-kubernetes-patch.yaml -e @/absolute/path/reviewed-policy.yaml -e jb_k8s_apply=true -e jb_k8s_local_backup_dir=/absolute/private/backup/path
+```
+
+There are no per-node prompts. The playbook:
+
+1. Refreshes preflight, captures and validates the off-host recovery backup, and
+   proves RBD provisioning, DNS, same-volume remount and snapshot restore on an
+   ARM64 and AMD64 worker. It persists the existing API audiences in kubeadm
+   ClusterConfiguration while preserving other arguments. Kubeadm plan and
+   dry-run must succeed before `kubeadm upgrade apply --yes`. It aligns kubelet
+   and kubectl and reapplies package holds even on a failed package operation.
+2. Waits for the API and target version, verifies API audiences, etcd and the
+   absence of kube-proxy, and checks all cluster components and probes before
+   beginning the serial worker stages.
+3. Before each worker, refreshes package/cache and cluster health evidence,
+   checks the current workload policy and Ceph safe-to-stop, cordons, rechecks
+   live placement and performs a server-side dry-run of eviction. It drains
+   via the normal Eviction API, rejects remaining nonterminal workload pods,
+   upgrades kubeadm first, then kubelet/kubectl, and validates the target package
+   versions, holds, runtime and Ready condition. It uncordons only after these
+   checks pass. `--delete-emptydir-data` is used only after the automated
+   per-owner emptyDir policy check. No `--force` or `--disable-eviction` is used.
+4. Validates recovery after every worker through the master: API/etcd,
+   all controllers and DaemonSets, CNPG readiness and disposable read/write
+   transactions, preserved PVC identities/bindings, Ceph quorum and PGs,
+   BGP advertisements, Gateway LAN TLS probes, KSM Prometheus scrapes, ESO
+   readiness and backup health. It also creates a disposable unique RBD namespace
+   to verify provision, remount and snapshot restore on the changed worker.
+   It cleans its successful canary namespace and retains a failed one for review.
+5. Verifies all nine nodes and the API at the target version. Using the existing
+   Velero schedule template, it runs a fresh full backup containing an isolated
+   RBD marker, restores that namespace to a different namespace, checks distinct
+   volume identities and the marker from the opposite node architecture, then
+   repeats the final cluster acceptance checks. The backup and restore records
+   remain as evidence. The earlier real OAuth application-data recovery was
+   verified under #326; the new final restore tests the current full backup and
+   actual persistent canary data path.
+
+## Failure and recovery
+
+Ansible `any_errors_fatal` and worker `serial: 1` halt the entire play. A failed
+worker drain or incomplete package upgrade leaves the target cordoned; a node
+that failed post-uncordon validation is not automatically modified again. Review
+actual placement, volumes, health and kubelet/kubeadm logs before choosing the
+recovery action. Package holds are restored even if a task fails after unhold.
+Do not rerun a partially failed upgrade until the target state and prior evidence
+are understood. Preserve the failed canary namespace for diagnosis. Do not use
+forced eviction, delete original PVCs or bypass PDBs to continue.
+
+For a failed control-plane step, keep workers untouched. Inspect kubelet and
+container logs, etcd health, static-pod backups and the tested etcd/off-host host
+configuration backup. Recovery of etcd/PKI/manifests is an owner-reviewed
+incident operation using the matching official guidance; no automatic downgrade
+or data-dir reset is attempted.
+
+The automated checks are required but cannot guarantee that a live operation
+will not encounter a new race, scheduling constraint, network or storage failure.
+Retain the run log, exact revision, backup/restore IDs, accepted outages and
+final evidence against #385. The owner records acceptance before closing it.
+
+## Validation status
+
+The source is a draft for review. Static Ansible lint/syntax and offline gate
+unit checks do not execute live host or cluster operations. Do not run apply
+mode until the reviewed workload settings, preflight and approval are complete.

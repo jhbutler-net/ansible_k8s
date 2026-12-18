@@ -1,0 +1,285 @@
+---
+- name: Validate every host before any Kubernetes upgrade
+  hosts: masters:workers
+  any_errors_fatal: true
+  vars_files:
+    - vars/k8s.yaml
+    - vars/k8s-patch.yaml
+  tasks:
+    - name: Confirm full inventory and no check-mode execution
+      ansible.builtin.assert:
+        that:
+          - not ansible_check_mode
+          - groups['masters'] | length == 1
+          - jb_drain_host == groups['masters'][0]
+          - ansible_play_hosts_all | sort == (groups['masters'] + groups['workers']) | sort
+          - groups['patch-workers'] | sort == groups['workers'] | sort
+          - jb_k8s_backup_max_age_hours | int > 0
+          - jb_k8s_max_osd_utilization_percent | int > 0
+          - jb_k8s_max_osd_utilization_percent | int < 100
+        fail_msg: Invoke against the complete reviewed inventory without --limit or --check; omit jb_k8s_apply for validation-only.
+
+    - name: Run host package and system preflight
+      ansible.builtin.include_tasks: tasks/k8s-patch-package-preflight.yaml
+
+- name: Run cluster preflight and upgrade the single control plane
+  hosts: masters
+  any_errors_fatal: true
+  vars_files:
+    - vars/k8s.yaml
+    - vars/k8s-patch.yaml
+  tasks:
+    - name: Set unique run identity before cluster preflight
+      ansible.builtin.set_fact:
+        jb_k8s_backup_run: "{{ ansible_date_time.iso8601_basic_short }}"
+        jb_k8s_baseline_path: "/var/tmp/kubernetes-patch-{{ ansible_date_time.iso8601_basic_short }}-baseline.json"
+
+    - name: Confirm current API version, kubeadm configuration and audience flags
+      become: true
+      become_user: root
+      block:
+        - name: Read administrator API version
+          ansible.builtin.command: kubectl --kubeconfig=/etc/kubernetes/admin.conf version -o json
+          changed_when: false
+          register: jb_k8s_api_version
+
+        - name: Check approved same-minor control-plane target
+          ansible.builtin.assert:
+            that:
+              - (jb_k8s_api_version.stdout | from_json).serverVersion.gitVersion.startswith('v' ~ jb_k8s_install_version ~ '.')
+              - (jb_k8s_api_version.stdout | from_json).serverVersion.gitVersion is version(jb_k8s_target_version, '<=')
+
+        - name: Read kubeadm ClusterConfiguration
+          ansible.builtin.command: kubectl --kubeconfig=/etc/kubernetes/admin.conf get configmap kubeadm-config -n kube-system -o json
+          changed_when: false
+          register: jb_k8s_configmap
+
+        - name: Parse kubeadm cluster configuration
+          ansible.builtin.set_fact:
+            jb_k8s_cluster_config: "{{ (jb_k8s_configmap.stdout | from_json).data.ClusterConfiguration | from_yaml }}"
+
+        - name: Read kube-apiserver pod arguments
+          ansible.builtin.command: >-
+            kubectl --kubeconfig=/etc/kubernetes/admin.conf get pod kube-apiserver-{{ inventory_hostname }} -n kube-system -o json
+          changed_when: false
+          register: jb_k8s_apiserver
+
+        - name: Check API audiences, issuer, disabled kube-proxy and local etcd
+          ansible.builtin.assert:
+            that:
+              - jb_k8s_cluster_config.apiVersion == 'kubeadm.k8s.io/v1beta4'
+              - jb_k8s_cluster_config.proxy.disabled | bool
+              - jb_k8s_cluster_config.etcd.local.dataDir == '/var/lib/etcd'
+              - jb_k8s_cluster_config.controlPlaneEndpoint == (ansible_host ~ ':6443')
+              - ('--api-audiences=' ~ (jb_k8s_api_audiences | join(','))) in (jb_k8s_apiserver.stdout | from_json).spec.containers[0].command
+              - >-
+                '--service-account-issuer=https://kubernetes.default.svc.cluster.local' in (jb_k8s_apiserver.stdout | from_json).spec.containers[0].command
+            fail_msg: Unexpected kubeadm configuration or API audiences; resolve drift before upgrading.
+
+        - name: Verify kubeadm certificate validity
+          ansible.builtin.command: kubeadm certs check-expiration -o json
+          changed_when: false
+          register: jb_k8s_certificates
+
+        - name: Verify certificates have not expired
+          ansible.builtin.assert:
+            that:
+              - (jb_k8s_certificates.stdout | from_json).certificates | selectattr('residualTimeSeconds', 'le', 0) | list | length == 0
+              - (jb_k8s_certificates.stdout | from_json).certificateAuthorities | selectattr('residualTimeSeconds', 'le', 0) | list | length == 0
+
+        - name: Check cluster, Ceph, backup, availability and recovery prerequisites
+          ansible.builtin.script:
+            cmd: >-
+              ../scripts/kubernetes-patch-gate.py preflight --config {{ jb_k8s_gate_config | to_json | quote }}
+              {{ '--baseline ' ~ (jb_k8s_baseline_path | quote) if jb_k8s_apply | bool else '' }}
+            executable: /usr/bin/python3
+          changed_when: false
+
+        - name: Rehearse server-side drains on every worker before the control-plane upgrade
+          ansible.builtin.command: >-
+            kubectl --kubeconfig=/etc/kubernetes/admin.conf drain {{ item }} --ignore-daemonsets --delete-emptydir-data --dry-run=server --timeout=2m
+          loop: "{{ groups['patch-workers'] }}"
+          changed_when: false
+
+        - name: Mark complete preflight for the rest of this run
+          ansible.builtin.set_fact:
+            jb_k8s_preflight_passed: true
+
+    - name: Upgrade control plane only in approved apply mode
+      when: jb_k8s_apply | bool
+      block:
+        - name: Require protected controller-side backup destination
+          ansible.builtin.assert:
+            that:
+              - jb_k8s_local_backup_dir is defined
+              - (jb_k8s_local_backup_dir | default('')).startswith('/')
+              - (jb_k8s_local_backup_dir | default('')) != '/'
+              - not (jb_k8s_local_backup_dir | default('')).startswith(playbook_dir | dirname)
+            fail_msg: Supply an absolute private off-host backup destination via jb_k8s_local_backup_dir.
+
+        - name: Create private off-host backup directory
+          ansible.builtin.file:
+            path: "{{ jb_k8s_local_backup_dir }}/{{ jb_k8s_backup_run }}"
+            state: directory
+            mode: '0700'
+          delegate_to: localhost
+          become: false
+
+        - name: Create and verify etcd snapshot, offline restore and host configuration backup
+          become: true
+          become_user: root
+          ansible.builtin.script:
+            cmd: >-
+              ../scripts/kubernetes-patch-gate.py backup --directory /var/backups/kubernetes-patch/{{ jb_k8s_backup_run }}
+            executable: /usr/bin/python3
+          changed_when: true
+
+        - name: Fetch protected recovery artifacts and validate checksums
+          become: true
+          become_user: root
+          ansible.builtin.fetch:
+            src: "/var/backups/kubernetes-patch/{{ jb_k8s_backup_run }}/{{ item }}"
+            dest: "{{ jb_k8s_local_backup_dir }}/{{ jb_k8s_backup_run }}/{{ item }}"
+            flat: true
+            validate_checksum: true
+          loop:
+            - etcd.db
+            - host-config.tar.gz
+          no_log: true
+
+        - name: Restrict fetched recovery artifacts
+          ansible.builtin.file:
+            path: "{{ jb_k8s_local_backup_dir }}/{{ jb_k8s_backup_run }}/{{ item }}"
+            mode: '0600'
+          delegate_to: localhost
+          become: false
+          loop:
+            - etcd.db
+            - host-config.tar.gz
+
+        - name: Verify RBD baseline on both worker architectures
+          become: true
+          become_user: root
+          ansible.builtin.script:
+            cmd: >-
+              ../scripts/kubernetes-patch-gate.py canary --node {{ item | quote }}
+            executable: /usr/bin/python3
+          loop: "{{ jb_k8s_canary_workers }}"
+          changed_when: true
+
+        - name: Persist API audiences in kubeadm configuration without replacing other arguments
+          become: true
+          become_user: root
+          block:
+            - name: Preserve other existing kubeadm API server arguments
+              ansible.builtin.set_fact:
+                jb_k8s_api_other_args: >-
+                  {{ jb_k8s_cluster_config.apiServer.extraArgs | default([]) | rejectattr('name', 'equalto', 'api-audiences') | list }}
+
+            - name: Build reviewed cluster configuration
+              ansible.builtin.set_fact:
+                jb_k8s_updated_config: >-
+                  {{ jb_k8s_cluster_config | combine({'apiServer': {'extraArgs': jb_k8s_api_other_args +
+                  [{'name': 'api-audiences', 'value': jb_k8s_api_audiences | join(',')}]}}, recursive=true) }}
+
+            - name: Patch kubeadm ConfigMap using resourceVersion compare
+              ansible.builtin.command:
+                argv:
+                  - kubectl
+                  - --kubeconfig=/etc/kubernetes/admin.conf
+                  - patch
+                  - configmap
+                  - kubeadm-config
+                  - -n
+                  - kube-system
+                  - --type=merge
+                  - -p
+                  - >-
+                    {{ {'metadata': {'resourceVersion': (jb_k8s_configmap.stdout | from_json).metadata.resourceVersion},
+                    'data': {'ClusterConfiguration': jb_k8s_updated_config | to_nice_yaml}} | to_json }}
+              changed_when: true
+              when: jb_k8s_updated_config != jb_k8s_cluster_config
+
+        - name: Upgrade the control plane with kubeadm then packages
+          ansible.builtin.include_tasks: tasks/k8s-patch-packages.yaml
+          when: >-
+            (jb_k8s_api_version.stdout | from_json).serverVersion.gitVersion != jb_k8s_target_version or
+            (jb_k8s_installed.results | rejectattr('stdout', 'equalto', jb_k8s_package_version) | list | length > 0)
+
+        - name: Read upgraded control-plane static pod
+          become: true
+          become_user: root
+          ansible.builtin.command: >-
+            kubectl --kubeconfig=/etc/kubernetes/admin.conf get pod kube-apiserver-{{ inventory_hostname }} -n kube-system -o json
+          register: jb_k8s_apiserver_after
+          changed_when: false
+          retries: 60
+          delay: 5
+          until: >-
+            jb_k8s_apiserver_after.rc == 0 and
+            ('--api-audiences=' ~ (jb_k8s_api_audiences | join(','))) in (jb_k8s_apiserver_after.stdout | from_json).spec.containers[0].command
+
+        - name: Confirm kube-proxy remains disabled
+          become: true
+          become_user: root
+          ansible.builtin.command: >-
+            kubectl --kubeconfig=/etc/kubernetes/admin.conf get daemonset kube-proxy -n kube-system --ignore-not-found -o name
+          changed_when: false
+          register: jb_k8s_proxy
+          failed_when: jb_k8s_proxy.rc != 0 or jb_k8s_proxy.stdout | length != 0
+
+        - name: Validate control-plane and whole-cluster recovery
+          become: true
+          become_user: root
+          ansible.builtin.script:
+            cmd: >-
+              ../scripts/kubernetes-patch-gate.py after --node {{ inventory_hostname | quote }} --config {{ jb_k8s_gate_config | to_json | quote }}
+              --baseline {{ jb_k8s_baseline_path | quote }}
+            executable: /usr/bin/python3
+          changed_when: false
+
+        - name: Mark control-plane upgrade accepted by validation
+          ansible.builtin.set_fact:
+            jb_k8s_master_validated: true
+
+- name: Upgrade workers one node at a time
+  ansible.builtin.import_playbook: upgrade-kubernetes-worker-patch.yaml
+
+- name: Validate final Kubernetes patch alignment
+  hosts: masters
+  any_errors_fatal: true
+  vars_files:
+    - vars/k8s.yaml
+    - vars/k8s-patch.yaml
+  tasks:
+    - name: Run final cluster acceptance checks
+      when: jb_k8s_apply | bool
+      become: true
+      become_user: root
+      ansible.builtin.script:
+        cmd: >-
+          ../scripts/kubernetes-patch-gate.py final --config {{ jb_k8s_gate_config | to_json | quote }}
+          --baseline {{ jb_k8s_baseline_path | quote }}
+        executable: /usr/bin/python3
+      changed_when: false
+
+    - name: Run a fresh full Velero backup and isolated cross-architecture RBD data recovery
+      when: jb_k8s_apply | bool
+      become: true
+      become_user: root
+      ansible.builtin.script:
+        cmd: >-
+          ../scripts/kubernetes-patch-gate.py final-recovery --config {{ jb_k8s_gate_config | to_json | quote }}
+        executable: /usr/bin/python3
+      changed_when: true
+
+    - name: Recheck cluster after final backup and restore
+      when: jb_k8s_apply | bool
+      become: true
+      become_user: root
+      ansible.builtin.script:
+        cmd: >-
+          ../scripts/kubernetes-patch-gate.py final --config {{ jb_k8s_gate_config | to_json | quote }}
+          --baseline {{ jb_k8s_baseline_path | quote }}
+        executable: /usr/bin/python3
+      changed_when: false
