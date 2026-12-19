@@ -33,7 +33,8 @@ all documented prerequisites and the selected policies are satisfied.
   cached digest of the running etcd image. The expected current image is
   `registry.k8s.io/etcd:3.6.8-0`; preflight checks both tool versions against the
   live member. Endpoint status and membership use the advertised client URL
-  that kubeadm discovers from the etcd static-pod annotation; health also checks
+  that kubeadm discovers from the etcd static-pod annotation; the registered
+  member peer URL must also match the active master address. Health also checks
   loopback. Host package installations are unnecessary. The online client
   receives host networking and read-only mounts of the healthcheck credentials;
   offline snapshot verification and restore only mount the backup directory.
@@ -167,6 +168,14 @@ and peer certificates from the control-plane migration contain the temporary
 `192.168.88.209` SAN instead of the active `192.168.88.200` address. The API
 remained ready on v1.36.0 and all workers remained unchanged. A validated
 snapshot and configuration archive were captured before this attempt.
+The owner repair plan subsequently found the single member still registered
+`https://192.168.88.209:2380` even though the static manifest already listens
+and advertises `https://192.168.88.200:2380`. Correct that registered peer URL
+through the supported `etcdctl member update` command while the existing single
+member is healthy on loopback. Verify the member name, exact ID, old peer URL
+and live client URL before using `--peer-urls=https://192.168.88.200:2380`, then
+confirm membership before the controlled restart. See
+[etcd runtime reconfiguration](https://etcd.io/docs/v3.6/op-guide/runtime-configuration/).
 
 The owner-reviewed incident script checks the exact master, versions, single
 member topology and loopback/API health. It uses the existing etcd CA to stage
