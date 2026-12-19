@@ -373,7 +373,13 @@ def etcd_health():
         "Expected one stacked etcd member",
     )
     require(not status[0]["Status"].get("errors"), "etcd reports endpoint errors")
-    require(members["members"][0].get("clientURLs") == [endpoint], "Etcd member advertises an unexpected endpoint")
+    member = members["members"][0]
+    require(member.get("clientURLs") == [endpoint], "Etcd member advertises an unexpected endpoint")
+    expected_peer = f"https://{pod['status']['hostIP']}:2380"
+    require(
+        member.get("peerURLs") == [expected_peer],
+        f"Etcd registered peer URLs {member.get('peerURLs')} do not match {expected_peer}",
+    )
     etcd_tool(image, "etcdctl", "endpoint", "health", online=True, endpoint=endpoint)
     etcd_tool(image, "etcdctl", "endpoint", "health", online=True)
     require(
