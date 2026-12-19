@@ -69,6 +69,23 @@ class PatchGateTests(unittest.TestCase):
                 with self.assertRaisesRegex(gate.GateError, "not cached"):
                     gate.etcd_image()
 
+    def test_etcd_health_checks_advertised_endpoint_used_by_kubeadm(self):
+        endpoint = "https://192.168.88.200:2379"
+        pod = {"metadata": {"annotations": {"kubeadm.kubernetes.io/etcd.advertise-client-urls": endpoint}},
+               "status": {"hostIP": "192.168.88.200"}}
+        responses = [json.dumps([{"Status": {"version": "3.6.8"}}]),
+                     json.dumps({"members": [{"clientURLs": [endpoint]}]}),
+                     "healthy", "healthy", "", "etcdctl version: 3.6.8", "etcdutl version: 3.6.8"]
+        with patch.object(gate, "etcd_pod", return_value=pod), patch.object(gate, "etcd_image", return_value="image"), patch.object(gate, "etcd_tool", side_effect=responses) as tool:
+            self.assertEqual(gate.etcd_health(), "image")
+            for call in tool.call_args_list[:3]:
+                self.assertEqual(call.kwargs["endpoint"], endpoint)
+            self.assertNotIn("endpoint", tool.call_args_list[3].kwargs)
+        pod["metadata"]["annotations"]["kubeadm.kubernetes.io/etcd.advertise-client-urls"] = "https://192.168.88.209:2379"
+        with patch.object(gate, "etcd_pod", return_value=pod), patch.object(gate, "etcd_image", return_value="image"):
+            with self.assertRaisesRegex(gate.GateError, "does not match its host IP"):
+                gate.etcd_health()
+
     def test_online_and_offline_etcd_tools_have_separate_mounts(self):
         image = "registry.k8s.io/etcd@sha256:" + "a" * 64
         with patch.object(gate, "run", return_value="ok") as run:

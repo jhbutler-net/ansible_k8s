@@ -291,15 +291,21 @@ def check_eviction_policy(config, workers, pods, deployments, statefulsets, clus
         raise GateError("Eviction prerequisites:\n" + "\n".join(sorted(errors)))
 
 
-def etcd_image():
-    """Use the running stacked member's exact, locally cached image."""
+def etcd_pod():
     pods = json.loads(
         kube("get", "pods", "-n", "kube-system", "-l", "component=etcd", "-o", "json")
     )["items"]
     require(len(pods) == 1, "Expected exactly one stacked etcd pod")
+    return pods[0]
+
+
+def etcd_image(pod=None):
+    """Use the running stacked member's exact, locally cached image."""
+    if pod is None:
+        pod = etcd_pod()
     containers = [
         container
-        for container in pods[0].get("status", {}).get("containerStatuses", [])
+        for container in pod.get("status", {}).get("containerStatuses", [])
         if container["name"] == "etcd" and container.get("ready")
     ]
     require(len(containers) == 1, "Stacked etcd container is not ready")
@@ -313,7 +319,7 @@ def etcd_image():
     return image
 
 
-def etcd_tool(image, tool, *args, online=False, directory=None, timeout=90):
+def etcd_tool(image, tool, *args, online=False, endpoint="https://127.0.0.1:2379", directory=None, timeout=90):
     """Run a disposable client container, mounting only its required host files."""
     command = [
         "ctr",
@@ -323,7 +329,7 @@ def etcd_tool(image, tool, *args, online=False, directory=None, timeout=90):
     ]
     if online:
         command.extend(
-            ["--net-host", "--env", "ETCDCTL_ENDPOINTS=https://127.0.0.1:2379"]
+            ["--net-host", "--env", f"ETCDCTL_ENDPOINTS={endpoint}"]
         )
         for variable, filename in (
             ("ETCDCTL_CACERT", "ca.crt"),
@@ -348,18 +354,27 @@ def etcd_tool(image, tool, *args, online=False, directory=None, timeout=90):
 
 
 def etcd_health():
-    image = etcd_image()
+    pod = etcd_pod()
+    image = etcd_image(pod)
+    endpoint = pod["metadata"].get("annotations", {}).get("kubeadm.kubernetes.io/etcd.advertise-client-urls")
+    require(
+        endpoint == f"https://{pod['status']['hostIP']}:2379",
+        "Etcd advertised client endpoint does not match its host IP",
+    )
+    # Kubeadm discovers this advertised endpoint, so verify its TLS and member access.
     status = json.loads(
-        etcd_tool(image, "etcdctl", "endpoint", "status", "-w", "json", online=True)
+        etcd_tool(image, "etcdctl", "endpoint", "status", "-w", "json", online=True, endpoint=endpoint)
     )
     members = json.loads(
-        etcd_tool(image, "etcdctl", "member", "list", "-w", "json", online=True)
+        etcd_tool(image, "etcdctl", "member", "list", "-w", "json", online=True, endpoint=endpoint)
     )
     require(
         len(status) == 1 and len(members["members"]) == 1,
         "Expected one stacked etcd member",
     )
     require(not status[0]["Status"].get("errors"), "etcd reports endpoint errors")
+    require(members["members"][0].get("clientURLs") == [endpoint], "Etcd member advertises an unexpected endpoint")
+    etcd_tool(image, "etcdctl", "endpoint", "health", online=True, endpoint=endpoint)
     etcd_tool(image, "etcdctl", "endpoint", "health", online=True)
     require(
         not etcd_tool(image, "etcdctl", "alarm", "list", online=True), "etcd has active alarms"
