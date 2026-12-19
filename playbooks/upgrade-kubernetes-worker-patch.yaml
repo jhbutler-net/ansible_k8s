@@ -4,7 +4,7 @@
   serial: 1
   any_errors_fatal: true
   order: inventory
-  gather_facts: true
+  gather_facts: false
   vars_files:
     - vars/k8s.yaml
     - vars/k8s-patch.yaml
@@ -18,6 +18,21 @@
               - hostvars[jb_drain_host].jb_k8s_preflight_passed | default(false) | bool
               - hostvars[jb_drain_host].jb_k8s_master_validated | default(false) | bool
             fail_msg: Run the complete upgrade-kubernetes-patch.yaml playbook against the reviewed inventory.
+
+        - name: Require the previous worker recovered before this stage
+          ansible.builtin.assert:
+            that:
+              - not (hostvars[jb_drain_host].jb_k8s_worker_stage_incomplete | default(false) | bool)
+            fail_msg: The previous worker did not complete recovery; stop and inspect it before continuing.
+
+        - name: Mark selected worker stage in progress
+          ansible.builtin.set_fact:
+            jb_k8s_worker_stage_incomplete: true
+          delegate_to: "{{ jb_drain_host }}"
+          delegate_facts: true
+
+        - name: Gather selected worker facts
+          ansible.builtin.setup:
 
         - name: Recheck target host package versions and holds
           ansible.builtin.include_tasks: tasks/k8s-patch-package-preflight.yaml
@@ -130,3 +145,9 @@
             executable: /usr/bin/python3
           delegate_to: "{{ jb_drain_host }}"
           changed_when: false
+
+        - name: Mark worker stage recovered after all validation checks
+          ansible.builtin.set_fact:
+            jb_k8s_worker_stage_incomplete: false
+          delegate_to: "{{ jb_drain_host }}"
+          delegate_facts: true

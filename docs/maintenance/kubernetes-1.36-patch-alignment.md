@@ -159,6 +159,35 @@ There are no per-node prompts. The playbook:
    verified under #326; the new final restore tests the current full backup and
    actual persistent canary data path.
 
+## Resume a recovered partial worker rollout
+
+If a worker stage is interrupted, inspect the node, package versions and Ceph
+before resuming. If the target is healthy at its prior patch and the operator
+has confirmed that the maintenance process is stopped, uncordon it to let
+node-bound storage recover. Wait for the expected OSDs, monitor quorum, and
+active+clean PGs. Do not resume while a worker is cordoned or storage is degraded.
+
+After the cluster has recovered, the resume playbook checks the already-aligned
+control plane and compares the live workload and PVC identities with the
+original approved run's baseline. Keep the original baseline on the master
+under `/var/tmp/kubernetes-patch-<run-id>-baseline.json`. Select the master
+for validation plus only the remaining intended workers; workers are patched
+serially in inventory order. A stage remains marked incomplete until its full
+postchecks succeed, so an interrupted SSH connection cannot advance the rollout.
+
+```sh
+pb=playbooks/resume-kubernetes-worker-patch.yaml
+policy=/absolute/path/reviewed-policy.yaml
+baseline=/var/tmp/kubernetes-patch-<run-id>-baseline.json
+uv run ansible-playbook -i cluster.yaml "$pb" -T 60 \
+  --limit masters,k8s-worker7,k8s-worker8 -e "@$policy" \
+  -e jb_k8s_apply=true -e "jb_k8s_resume_baseline_path=$baseline"
+```
+
+For the final remaining workers, add `-e jb_k8s_resume_finalize=true`. This
+requires all nine nodes to have aligned to the target, then runs the full final
+cluster and Velero recovery acceptance from the original patch playbook.
+
 ## Failure and recovery
 
 ### Etcd advertised-address certificate repair

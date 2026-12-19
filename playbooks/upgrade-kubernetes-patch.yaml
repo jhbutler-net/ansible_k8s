@@ -310,34 +310,6 @@
     - vars/k8s.yaml
     - vars/k8s-patch.yaml
   tasks:
-    - name: Run final cluster acceptance checks
+    - name: Run complete final acceptance and recovery rehearsal
       when: jb_k8s_apply | bool
-      become: true
-      become_user: root
-      ansible.builtin.script:
-        cmd: >-
-          ../scripts/kubernetes-patch-gate.py final --config {{ jb_k8s_gate_config | to_json | quote }}
-          --baseline {{ jb_k8s_baseline_path | quote }}
-        executable: /usr/bin/python3
-      changed_when: false
-
-    - name: Run a fresh full Velero backup and isolated cross-architecture RBD data recovery
-      when: jb_k8s_apply | bool
-      become: true
-      become_user: root
-      ansible.builtin.script:
-        cmd: >-
-          ../scripts/kubernetes-patch-gate.py final-recovery --config {{ jb_k8s_gate_config | to_json | quote }}
-        executable: /usr/bin/python3
-      changed_when: true
-
-    - name: Recheck cluster after final backup and restore
-      when: jb_k8s_apply | bool
-      become: true
-      become_user: root
-      ansible.builtin.script:
-        cmd: >-
-          ../scripts/kubernetes-patch-gate.py final --config {{ jb_k8s_gate_config | to_json | quote }}
-          --baseline {{ jb_k8s_baseline_path | quote }}
-        executable: /usr/bin/python3
-      changed_when: false
+      ansible.builtin.include_tasks: tasks/k8s-patch-final-validation.yaml
