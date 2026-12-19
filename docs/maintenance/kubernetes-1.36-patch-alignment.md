@@ -184,6 +184,15 @@ uv run ansible-playbook -i cluster.yaml "$pb" -T 60 \
   -e jb_k8s_apply=true -e "jb_k8s_resume_baseline_path=$baseline"
 ```
 
+If a long drain repeatedly loses its SSH connection to the control plane,
+select the controller's administrative Kubernetes context explicitly using
+`-e "jb_k8s_controller_drain_context=$context"`, where `context` is the
+operator's verified context. The worker node UID is compared against the
+master's admin context and eviction/node patch permissions are checked before
+cordon. The server-side drain rehearsal and real eviction drain then run on
+the controller, avoiding the SSH connection for those two commands. All other
+stage checks and host upgrades retain their existing execution paths.
+
 For the final remaining workers, add `-e jb_k8s_resume_finalize=true`. This
 requires all nine nodes to have aligned to the target, then runs the full final
 cluster and Velero recovery acceptance from the original patch playbook.

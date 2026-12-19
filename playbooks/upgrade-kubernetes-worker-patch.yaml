@@ -48,6 +48,43 @@
           delegate_to: "{{ jb_drain_host }}"
           changed_when: false
 
+        - name: Verify optional controller-side drain context before cordoning
+          when: jb_k8s_controller_drain_context | length > 0
+          block:
+            - name: Read target node UID from the master
+              become: true
+              become_user: root
+              ansible.builtin.command: >-
+                kubectl --kubeconfig=/etc/kubernetes/admin.conf get node {{ inventory_hostname }} -o jsonpath={.metadata.uid}
+              delegate_to: "{{ jb_drain_host }}"
+              changed_when: false
+              register: jb_k8s_master_node_uid
+
+            - name: Read target node UID from the controller context
+              become: false
+              ansible.builtin.command: >-
+                kubectl --context {{ jb_k8s_controller_drain_context | quote }} get node {{ inventory_hostname }} -o jsonpath={.metadata.uid}
+              delegate_to: localhost
+              changed_when: false
+              register: jb_k8s_controller_node_uid
+
+            - name: Confirm both contexts identify the same Kubernetes node
+              ansible.builtin.assert:
+                that:
+                  - jb_k8s_master_node_uid.stdout | length > 0
+                  - jb_k8s_controller_node_uid.stdout == jb_k8s_master_node_uid.stdout
+                fail_msg: The controller context does not identify the intended cluster node.
+
+            - name: Verify controller context is authorized to evict pods and patch the node
+              become: false
+              ansible.builtin.command: >-
+                kubectl --context {{ jb_k8s_controller_drain_context | quote }} auth can-i {{ item }} --quiet
+              loop:
+                - create pods --subresource=eviction --all-namespaces
+                - patch nodes/{{ inventory_hostname }}
+              delegate_to: localhost
+              changed_when: false
+
         - name: Cordon the selected worker
           become: true
           become_user: root
@@ -65,23 +102,40 @@
           delegate_to: "{{ jb_drain_host }}"
           changed_when: false
 
-        - name: Rehearse server-side eviction after cordon
+        - name: Drain through the master when no controller context is provided
+          when: jb_k8s_controller_drain_context | length == 0
           become: true
           become_user: root
-          ansible.builtin.command: >-
-            kubectl --kubeconfig=/etc/kubernetes/admin.conf drain {{ inventory_hostname }}
-            --ignore-daemonsets --delete-emptydir-data --dry-run=server --timeout=2m
           delegate_to: "{{ jb_drain_host }}"
-          changed_when: false
+          block:
+            - name: Rehearse server-side eviction after cordon
+              ansible.builtin.command: >-
+                kubectl --kubeconfig=/etc/kubernetes/admin.conf drain {{ inventory_hostname }}
+                --ignore-daemonsets --delete-emptydir-data --dry-run=server --timeout=2m
+              changed_when: false
 
-        - name: Drain using the normal Eviction API, with approved emptyDir discard
-          become: true
-          become_user: root
-          ansible.builtin.command: >-
-            kubectl --kubeconfig=/etc/kubernetes/admin.conf drain {{ inventory_hostname }}
-            --ignore-daemonsets --delete-emptydir-data --timeout=30m
-          delegate_to: "{{ jb_drain_host }}"
-          changed_when: true
+            - name: Drain using the normal Eviction API, with approved emptyDir discard
+              ansible.builtin.command: >-
+                kubectl --kubeconfig=/etc/kubernetes/admin.conf drain {{ inventory_hostname }}
+                --ignore-daemonsets --delete-emptydir-data --timeout=30m
+              changed_when: true
+
+        - name: Drain directly through the verified operator context
+          when: jb_k8s_controller_drain_context | length > 0
+          become: false
+          delegate_to: localhost
+          block:
+            - name: Rehearse server-side eviction from the controller
+              ansible.builtin.command: >-
+                kubectl --context {{ jb_k8s_controller_drain_context | quote }} drain {{ inventory_hostname }}
+                --ignore-daemonsets --delete-emptydir-data --dry-run=server --timeout=2m
+              changed_when: false
+
+            - name: Drain from the controller using the normal Eviction API
+              ansible.builtin.command: >-
+                kubectl --context {{ jb_k8s_controller_drain_context | quote }} drain {{ inventory_hostname }}
+                --ignore-daemonsets --delete-emptydir-data --timeout=30m
+              changed_when: true
 
         - name: Read pods still placed on the target worker
           become: true
