@@ -1,17 +1,20 @@
 ---
 - name: Verify host architecture and operating system
   ansible.builtin.assert:
+    success_msg: "{{ ansible_facts.distribution }} {{ ansible_facts.distribution_release }} / {{ ansible_facts.architecture }}"
     that:
       - ansible_facts['distribution'] == 'Ubuntu'
       - ansible_facts['distribution_release'] == 'noble'
       - ansible_facts['architecture'] in ['x86_64', 'aarch64']
     fail_msg: This patch alignment was scoped to the current Noble AMD64 and ARM64 fleet.
+  when: "'platform' not in jb_k8s_disabled_checks"
 
 - name: Refresh host package indexes  # noqa command-instead-of-module
   become: true
   become_user: root
   ansible.builtin.command: apt-get update --error-on=any
   changed_when: false
+  when: "'package-availability' not in jb_k8s_disabled_checks"
 
 - name: Confirm exact target package availability
   ansible.builtin.command: apt-cache madison {{ item }}
@@ -21,6 +24,12 @@
     jb_k8s_available.rc != 0 or
     not (jb_k8s_available.stdout is search('\|\s*' ~ (jb_k8s_package_version | regex_escape) ~ '\s*\|'))
   loop: "{{ jb_k8s_packages }}"
+  when: "'package-availability' not in jb_k8s_disabled_checks"
+
+- name: Report confirm exact target package availability
+  ansible.builtin.debug:
+    var: jb_k8s_available.results | map(attribute='stdout_lines') | list
+  when: jb_k8s_available is defined and jb_k8s_available is not skipped
 
 - name: Check installed packages are on the approved minor and at or below target
   ansible.builtin.command:
@@ -37,6 +46,12 @@
     not jb_k8s_installed.stdout.startswith(jb_k8s_install_version ~ '.') or
     not (jb_k8s_installed.stdout.split('-')[0] is version(jb_k8s_package_version.split('-')[0], '<='))
   loop: "{{ jb_k8s_packages }}"
+  when: "'package-versions' not in jb_k8s_disabled_checks"
+
+- name: Report check installed packages are on the approved minor and at or below target
+  ansible.builtin.debug:
+    var: jb_k8s_installed.results | map(attribute='stdout') | list
+  when: jb_k8s_installed is defined and jb_k8s_installed is not skipped
 
 - name: Ensure Kubernetes packages are held
   become: true
@@ -50,30 +65,44 @@
   ansible.builtin.command: apt-mark showhold
   changed_when: false
   register: jb_k8s_holds
+  when: "'package-holds' not in jb_k8s_disabled_checks"
 
 - name: Confirm Kubernetes packages are held
   ansible.builtin.assert:
+    success_msg: "Held packages: {{ jb_k8s_holds.stdout_lines | join(', ') }}"
     that: jb_k8s_packages | difference(jb_k8s_holds.stdout_lines) | length == 0
     fail_msg: >-
       Kubernetes package holds could not be established:
       {{ jb_k8s_packages | difference(jb_k8s_holds.stdout_lines) | join(', ') }}
+  when: "'package-holds' not in jb_k8s_disabled_checks"
 
 - name: Gather system service facts
   ansible.builtin.service_facts:
+  when: "'host-runtime' not in jb_k8s_disabled_checks"
 
 - name: Check containerd and kubelet service health
   ansible.builtin.assert:
+    success_msg: "{{ item }}: {{ ansible_facts.services[item].state }}"
     that: ansible_facts.services[item].state == 'running'
   loop:
     - containerd.service
     - kubelet.service
+  when: "'host-runtime' not in jb_k8s_disabled_checks"
 
 - name: Check free space and inodes on root and runtime filesystems
   ansible.builtin.command: >-
-    python3 -c 'import os,sys; s=os.statvfs(sys.argv[1]); assert s.f_bavail*s.f_frsize >= 2147483648 and s.f_favail >= 10000'
+    python3 -c 'import os,sys; s=os.statvfs(sys.argv[1]); print(f"{sys.argv[1]}: {s.f_bavail*s.f_frsize} bytes free, {s.f_favail} inodes free");
+    assert s.f_bavail*s.f_frsize >= 2147483648 and s.f_favail >= 10000'
     {{ item }}
   changed_when: false
   loop:
     - /
     - /var/lib/containerd
     - /var/lib/kubelet
+  when: "'host-capacity' not in jb_k8s_disabled_checks"
+  register: jb_k8s_space
+
+- name: Report check free space and inodes on root and runtime filesystems
+  ansible.builtin.debug:
+    var: jb_k8s_space.results | map(attribute='stdout') | list
+  when: jb_k8s_space is defined and jb_k8s_space is not skipped

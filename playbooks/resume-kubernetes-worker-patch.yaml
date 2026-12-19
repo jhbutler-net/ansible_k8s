@@ -7,6 +7,9 @@
     - vars/k8s.yaml
     - vars/k8s-patch.yaml
   tasks:
+    - name: Report check configuration
+      ansible.builtin.include_tasks: tasks/k8s-patch-check-options.yaml
+
     - name: Require a master and an explicit subset of workers
       ansible.builtin.assert:
         that:
@@ -24,6 +27,7 @@
         fail_msg: >-
           Supply --limit with the master and only the selected workers, enable apply,
           and specify the original run's recovery baseline on the master.
+      when: "'workflow' not in jb_k8s_disabled_checks"
 
 - name: Revalidate previous control-plane upgrade before resuming workers
   hosts: masters
@@ -38,14 +42,14 @@
         jb_k8s_baseline_path: "{{ jb_k8s_resume_baseline_path }}"
 
     - name: Validate current control plane, cluster recovery and original PVC identities
-      become: true
-      become_user: root
-      ansible.builtin.script:
-        cmd: >-
-          ../scripts/kubernetes-patch-gate.py after --node {{ inventory_hostname | quote }} --config {{ jb_k8s_gate_config | to_json | quote }}
-          --baseline {{ jb_k8s_baseline_path | quote }}
-        executable: /usr/bin/python3
-      changed_when: false
+      ansible.builtin.include_tasks: tasks/k8s-patch-gate.yaml
+      loop: "{{ jb_k8s_cluster_categories | reject('in', jb_k8s_placement_categories) | list }}"
+      loop_control:
+        loop_var: jb_k8s_gate_category
+      vars:
+        jb_k8s_gate_phase: after
+        jb_k8s_gate_node: "{{ inventory_hostname }}"
+        jb_k8s_gate_baseline: "{{ jb_k8s_baseline_path }}"
 
     - name: Mark verified control plane and recovered cluster for resumed stages
       ansible.builtin.set_fact:

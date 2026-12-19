@@ -1,13 +1,12 @@
 ---
 - name: Run final cluster acceptance checks
-  become: true
-  become_user: root
-  ansible.builtin.script:
-    cmd: >-
-      {{ (playbook_dir ~ '/../scripts/kubernetes-patch-gate.py') | quote }} final --config {{ jb_k8s_gate_config | to_json | quote }}
-      --baseline {{ jb_k8s_baseline_path | quote }}
-    executable: /usr/bin/python3
-  changed_when: false
+  ansible.builtin.include_tasks: k8s-patch-gate.yaml
+  loop: "{{ jb_k8s_cluster_categories | reject('in', jb_k8s_placement_categories) | list }}"
+  loop_control:
+    loop_var: jb_k8s_gate_category
+  vars:
+    jb_k8s_gate_phase: final
+    jb_k8s_gate_baseline: "{{ jb_k8s_baseline_path | default('') }}"
 
 - name: Run a fresh full Velero backup and isolated cross-architecture RBD data recovery
   become: true
@@ -17,13 +16,19 @@
       {{ (playbook_dir ~ '/../scripts/kubernetes-patch-gate.py') | quote }} final-recovery --config {{ jb_k8s_gate_config | to_json | quote }}
     executable: /usr/bin/python3
   changed_when: true
+  when: "'velero-recovery' not in jb_k8s_disabled_checks"
+  register: jb_k8s_final_recovery
+
+- name: Report run a fresh full velero backup and isolated cross-architecture rbd data recovery
+  ansible.builtin.debug:
+    var: jb_k8s_final_recovery.stdout_lines
+  when: jb_k8s_final_recovery is defined and jb_k8s_final_recovery is not skipped
 
 - name: Recheck cluster after final backup and restore
-  become: true
-  become_user: root
-  ansible.builtin.script:
-    cmd: >-
-      {{ (playbook_dir ~ '/../scripts/kubernetes-patch-gate.py') | quote }} final --config {{ jb_k8s_gate_config | to_json | quote }}
-      --baseline {{ jb_k8s_baseline_path | quote }}
-    executable: /usr/bin/python3
-  changed_when: false
+  ansible.builtin.include_tasks: k8s-patch-gate.yaml
+  loop: "{{ jb_k8s_cluster_categories | reject('in', jb_k8s_placement_categories) | list }}"
+  loop_control:
+    loop_var: jb_k8s_gate_category
+  vars:
+    jb_k8s_gate_phase: final
+    jb_k8s_gate_baseline: "{{ jb_k8s_baseline_path | default('') }}"

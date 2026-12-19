@@ -1,0 +1,27 @@
+---
+- name: Check {{ jb_k8s_gate_phase ~ " / " ~ jb_k8s_gate_category }}
+  when: jb_k8s_gate_category not in jb_k8s_disabled_checks
+  become: true
+  become_user: root
+  delegate_to: "{{ jb_drain_host }}"
+  block:
+    - name: Run {{ jb_k8s_gate_phase ~ " / " ~ jb_k8s_gate_category }}
+      ansible.builtin.script:
+        cmd: >-
+          {{ (playbook_dir ~ '/../scripts/kubernetes-patch-gate.py') | quote }}
+          {{ jb_k8s_gate_phase }} --check-category {{ jb_k8s_gate_category }}
+          --config {{ jb_k8s_gate_config | to_json | quote }}
+          {{ '--node ' ~ (jb_k8s_gate_node | quote) if jb_k8s_gate_node | default('') else '' }}
+          {{ '--baseline ' ~ (jb_k8s_gate_baseline | quote) if jb_k8s_gate_baseline | default('') else '' }}
+        executable: /usr/bin/python3
+      register: jb_k8s_check_result
+      changed_when: false
+
+    - name: Report {{ jb_k8s_gate_phase ~ " / " ~ jb_k8s_gate_category }}
+      ansible.builtin.debug:
+        var: jb_k8s_check_result.stdout_lines
+
+- name: Report disabled {{ jb_k8s_gate_phase ~ " / " ~ jb_k8s_gate_category }}
+  ansible.builtin.debug:
+    msg: "SKIP {{ jb_k8s_gate_category }} (operator disabled)"
+  when: jb_k8s_gate_category in jb_k8s_disabled_checks

@@ -1,6 +1,63 @@
 ---
 # Approval inputs are supplied once at invocation, after reviewing preflight.
 jb_k8s_apply: false
+jb_k8s_disabled_checks: []
+jb_k8s_check_categories:
+  - workflow
+  - controller-context
+  - platform
+  - package-availability
+  - package-versions
+  - package-holds
+  - host-runtime
+  - host-capacity
+  - control-plane-config
+  - certificates
+  - drain-rehearsal
+  - drain-completion
+  - kubeadm-plan
+  - backup-validation
+  - rbd-canary
+  - velero-recovery
+  - api
+  - etcd
+  - node-state
+  - database-policy
+  - eviction-policy
+  - capacity
+  - controllers
+  - databases
+  - pvc
+  - external-secrets
+  - gateways
+  - bgp
+  - metrics
+  - service-probes
+  - ceph-health
+  - ceph-safe-to-stop
+  - velero
+  - baseline
+jb_k8s_cluster_categories:
+  - api
+  - etcd
+  - node-state
+  - database-policy
+  - eviction-policy
+  - capacity
+  - controllers
+  - databases
+  - pvc
+  - external-secrets
+  - gateways
+  - bgp
+  - metrics
+  - service-probes
+  - ceph-health
+  - ceph-safe-to-stop
+  - velero
+  - baseline
+jb_k8s_placement_categories: [eviction-policy, capacity, ceph-safe-to-stop]
+jb_k8s_drain_categories: [node-state, eviction-policy, capacity, ceph-health, ceph-safe-to-stop]
 jb_k8s_preflight_completed: false
 jb_k8s_controller_drain_context: ""
 jb_k8s_backup_max_age_hours: 168
@@ -54,6 +111,7 @@ jb_k8s_packages:
   - kubectl
 jb_k8s_target_version: "v{{ jb_k8s_package_version.split('-')[0] }}"
 jb_k8s_gate_config:
+  disabled_checks: "{{ jb_k8s_disabled_checks }}"
   nodes: "{{ groups['masters'] + groups['workers'] }}"
   workers: "{{ groups['workers'] }}"
   target: "{{ jb_k8s_target_version }}"

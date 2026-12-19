@@ -19,20 +19,41 @@
       register: jb_k8s_kubeadm_version
       changed_when: false
       failed_when: jb_k8s_kubeadm_version.stdout != jb_k8s_target_version
+      when: "'package-versions' not in jb_k8s_disabled_checks"
+
+    - name: Report confirm kubeadm version
+      ansible.builtin.debug:
+        var: jb_k8s_kubeadm_version.stdout_lines
+      when: jb_k8s_kubeadm_version is defined and jb_k8s_kubeadm_version is not skipped
 
     - name: Review kubeadm control-plane plan
       ansible.builtin.command: kubeadm upgrade plan {{ jb_k8s_target_version }}
       changed_when: false
       when:
+        - "'kubeadm-plan' not in jb_k8s_disabled_checks"
         - inventory_hostname in groups['masters']
         - (jb_k8s_api_version.stdout | from_json).serverVersion.gitVersion != jb_k8s_target_version
+      register: jb_k8s_plan
+
+    - name: Report review kubeadm control-plane plan
+      ansible.builtin.debug:
+        var: jb_k8s_plan.stdout_lines
+      when: jb_k8s_plan is defined and jb_k8s_plan is not skipped
 
     - name: Rehearse kubeadm control-plane upgrade
       ansible.builtin.command: kubeadm upgrade apply {{ jb_k8s_target_version }} --dry-run --yes
       changed_when: false
       when:
+        - "'kubeadm-plan' not in jb_k8s_disabled_checks"
         - inventory_hostname in groups['masters']
         - (jb_k8s_api_version.stdout | from_json).serverVersion.gitVersion != jb_k8s_target_version
+
+      register: jb_k8s_plan_rehearsal
+
+    - name: Report control-plane dry-run result
+      ansible.builtin.debug:
+        msg: "kubeadm dry-run exit code {{ jb_k8s_plan_rehearsal.rc }}"
+      when: jb_k8s_plan_rehearsal is defined and jb_k8s_plan_rehearsal is not skipped
 
     - name: Apply kubeadm control-plane patch
       ansible.builtin.command: kubeadm upgrade apply {{ jb_k8s_target_version }} --yes
@@ -77,22 +98,37 @@
   register: jb_k8s_installed
   failed_when: jb_k8s_installed.stdout != jb_k8s_package_version
   loop: "{{ jb_k8s_packages }}"
+  when: "'package-versions' not in jb_k8s_disabled_checks"
+
+- name: Report confirm installed kubernetes package versions
+  ansible.builtin.debug:
+    var: jb_k8s_installed.results | map(attribute='stdout') | list
+  when: jb_k8s_installed is defined and jb_k8s_installed is not skipped
 
 - name: Confirm package holds after upgrade
   ansible.builtin.command: apt-mark showhold
   changed_when: false
   register: jb_k8s_holds
   failed_when: jb_k8s_packages | difference(jb_k8s_holds.stdout_lines) | length != 0
+  when: "'package-holds' not in jb_k8s_disabled_checks"
+
+- name: Report confirm package holds after upgrade
+  ansible.builtin.debug:
+    var: jb_k8s_holds.stdout_lines
+  when: jb_k8s_holds is defined and jb_k8s_holds is not skipped
 
 - name: Gather system service facts
   ansible.builtin.service_facts:
+  when: "'host-runtime' not in jb_k8s_disabled_checks"
 
 - name: Check runtime and kubelet services after upgrade
   ansible.builtin.assert:
+    success_msg: "{{ item }}: {{ ansible_facts.services[item].state }}"
     that: ansible_facts.services[item].state == 'running'
   loop:
     - containerd.service
     - kubelet.service
+  when: "'host-runtime' not in jb_k8s_disabled_checks"
 
 - name: Wait for kubelet to report target version
   become: true
@@ -105,6 +141,12 @@
   retries: 60
   delay: 5
   until: jb_k8s_reported_version.rc == 0 and jb_k8s_reported_version.stdout == jb_k8s_target_version
+  when: "'node-state' not in jb_k8s_disabled_checks"
+
+- name: Report wait for kubelet to report target version
+  ansible.builtin.debug:
+    var: jb_k8s_reported_version.stdout_lines
+  when: jb_k8s_reported_version is defined and jb_k8s_reported_version is not skipped
 
 - name: Wait for node readiness
   become: true
@@ -113,3 +155,10 @@
     kubectl --kubeconfig=/etc/kubernetes/admin.conf wait --for=condition=Ready node/{{ inventory_hostname }} --timeout=10m
   delegate_to: "{{ jb_drain_host }}"
   changed_when: false
+  when: "'node-state' not in jb_k8s_disabled_checks"
+  register: jb_k8s_ready
+
+- name: Report wait for node readiness
+  ansible.builtin.debug:
+    var: jb_k8s_ready.stdout_lines
+  when: jb_k8s_ready is defined and jb_k8s_ready is not skipped

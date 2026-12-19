@@ -1,0 +1,14 @@
+---
+- name: Validate requested check categories
+  ansible.builtin.assert:
+    that:
+      - jb_k8s_disabled_checks is sequence
+      - jb_k8s_disabled_checks is not string
+      - jb_k8s_disabled_checks is not mapping
+      - jb_k8s_disabled_checks | difference(jb_k8s_check_categories) | length == 0
+    fail_msg: "Supply jb_k8s_disabled_checks as a YAML/JSON list of known categories."
+    success_msg: "Enabled checks: {{ jb_k8s_check_categories | difference(jb_k8s_disabled_checks) | sort | join(', ') }}"
+
+- name: Report operator-disabled check categories
+  ansible.builtin.debug:
+    msg: "Disabled checks: {{ jb_k8s_disabled_checks | join(', ') or 'none' }}"

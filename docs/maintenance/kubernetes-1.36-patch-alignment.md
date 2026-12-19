@@ -264,3 +264,9 @@ final evidence against #385. The owner records acceptance before closing it.
 The source is a draft for review. Static Ansible lint/syntax and offline gate
 unit checks do not execute live host or cluster operations. Do not run apply
 mode until the reviewed workload settings, preflight and approval are complete.
+
+### Check output and category controls
+
+See [Kubernetes patch validation controls](kubernetes-patch-checks.md) for the
+complete check catalogue, per-phase output and the `jb_k8s_disabled_checks`
+extra variable accepted by the full and resume playbooks.
