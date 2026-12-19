@@ -1,0 +1,85 @@
+---
+- name: Publish reviewed numeric worker capability labels
+  hosts: workers
+  gather_facts: false
+  any_errors_fatal: true
+  vars_files:
+    - vars/k8s.yaml
+  tasks:
+    - name: Require a reviewed report directory
+      ansible.builtin.assert:
+        that:
+          - not ansible_check_mode
+          - jb_capability_report_dir is defined
+          - (jb_capability_report_dir | default('')).startswith('/')
+        fail_msg: Supply the absolute report directory from the reviewed measurement run.
+
+    - name: Read reviewed worker report
+      ansible.builtin.set_fact:
+        jb_capability_report: >-
+          {{ lookup('ansible.builtin.file', jb_capability_report_dir ~ '/' ~ inventory_hostname ~ '.json') | from_json }}
+
+    - name: Verify current worker identity
+      ansible.builtin.include_tasks: tasks/worker-capability-node.yaml
+
+    - name: Inspect the current kubelet filesystem without a benchmark
+      become: true
+      become_user: root
+      ansible.builtin.script:
+        cmd: ../scripts/measure-worker-storage.py inspect
+        executable: /usr/bin/python3
+      register: jb_capability_storage_current
+      changed_when: false
+
+    - name: Require matching worker, memory, filesystem and valid measured IOPS
+      ansible.builtin.assert:
+        that:
+          - jb_capability_report.node == inventory_hostname
+          - jb_capability_report.uid == jb_capability_node.metadata.uid
+          - jb_capability_report.allocatable_memory_mib | int == jb_capability_memory_mib | int
+          - jb_capability_report.storage.filesystem == (jb_capability_storage_current.stdout | from_json)
+          - jb_capability_report.storage.profile == '4k-randrw-70r-qd1-direct-20s-256m-prefilled'
+          - jb_capability_report.storage.mixed_iops is integer
+          - jb_capability_report.storage.mixed_iops > 0
+        success_msg: >-
+          {{ inventory_hostname }}: {{ jb_capability_report.allocatable_memory_mib }} MiB allocatable;
+          {{ jb_capability_report.storage.mixed_iops }} measured mixed IOPS.
+        fail_msg: The measurement does not match the current worker; repeat the benchmark before labeling.
+
+    - name: Apply reviewed numeric capability labels
+      become: true
+      become_user: root
+      delegate_to: "{{ jb_drain_host }}"
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - --kubeconfig=/etc/kubernetes/admin.conf
+          - label
+          - node
+          - "{{ inventory_hostname }}"
+          - "tinydev.build/allocatable-memory-mib={{ jb_capability_report.allocatable_memory_mib }}"
+          - "tinydev.build/kubelet-randrw-iops={{ jb_capability_report.storage.mixed_iops }}"
+          - --overwrite
+      register: jb_capability_label_result
+      changed_when: "'not labeled' not in jb_capability_label_result.stdout"
+      throttle: 1
+
+    - name: Read back worker capability labels
+      become: true
+      become_user: root
+      delegate_to: "{{ jb_drain_host }}"
+      ansible.builtin.command: >-
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf get node {{ inventory_hostname }} -o json
+      register: jb_capability_readback
+      changed_when: false
+
+    - name: Verify published capability labels
+      ansible.builtin.assert:
+        that:
+          - >-
+            (jb_capability_readback.stdout | from_json).metadata.labels['tinydev.build/allocatable-memory-mib']
+            == (jb_capability_report.allocatable_memory_mib | string)
+          - >-
+            (jb_capability_readback.stdout | from_json).metadata.labels['tinydev.build/kubelet-randrw-iops']
+            == (jb_capability_report.storage.mixed_iops | string)
+        success_msg: "{{ inventory_hostname }} capability labels verified."

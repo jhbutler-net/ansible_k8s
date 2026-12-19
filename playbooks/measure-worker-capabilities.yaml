@@ -1,0 +1,68 @@
+---
+- name: Measure worker memory capacity and kubelet filesystem IOPS
+  hosts: workers
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+  vars_files:
+    - vars/k8s.yaml
+  vars:
+    jb_capability_install_fio: false
+  tasks:
+    - name: Require an explicit controller-side report directory
+      ansible.builtin.assert:
+        that:
+          - not ansible_check_mode
+          - jb_capability_report_dir is defined
+          - (jb_capability_report_dir | default('')).startswith('/')
+        fail_msg: Supply an absolute private report directory with jb_capability_report_dir.
+
+    - name: Read worker capability identity
+      ansible.builtin.include_tasks: tasks/worker-capability-node.yaml
+
+    - name: Install fio from Ubuntu when explicitly requested
+      become: true
+      become_user: root
+      ansible.builtin.apt:
+        name: fio
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      when: jb_capability_install_fio | bool
+
+    - name: Run one bounded local filesystem benchmark
+      become: true
+      become_user: root
+      ansible.builtin.script:
+        cmd: ../scripts/measure-worker-storage.py benchmark
+        executable: /usr/bin/python3
+      register: jb_capability_storage_result
+      changed_when: false
+
+    - name: Assemble worker capability report
+      ansible.builtin.set_fact:
+        jb_capability_report:
+          node: "{{ inventory_hostname }}"
+          uid: "{{ jb_capability_node.metadata.uid }}"
+          allocatable_memory_mib: "{{ jb_capability_memory_mib | int }}"
+          storage: "{{ jb_capability_storage_result.stdout | from_json }}"
+
+    - name: Create private report directory
+      delegate_to: localhost
+      become: false
+      ansible.builtin.file:
+        path: "{{ jb_capability_report_dir }}"
+        state: directory
+        mode: '0700'
+
+    - name: Save worker measurement for review
+      delegate_to: localhost
+      become: false
+      ansible.builtin.copy:
+        content: "{{ jb_capability_report | to_nice_json }}\n"
+        dest: "{{ jb_capability_report_dir }}/{{ inventory_hostname }}.json"
+        mode: '0600'
+
+    - name: Display memory and measured storage capability
+      ansible.builtin.debug:
+        var: jb_capability_report

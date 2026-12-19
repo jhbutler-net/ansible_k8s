@@ -1,0 +1,25 @@
+---
+- name: Read current Kubernetes node identity and capacity
+  become: true
+  become_user: root
+  delegate_to: "{{ jb_drain_host }}"
+  ansible.builtin.command: >-
+    kubectl --kubeconfig=/etc/kubernetes/admin.conf get node {{ inventory_hostname }} -o json
+  register: jb_capability_node_raw
+  changed_when: false
+
+- name: Parse Kubernetes node report
+  ansible.builtin.set_fact:
+    jb_capability_node: "{{ jb_capability_node_raw.stdout | from_json }}"
+
+- name: Verify worker is Ready and has numeric allocatable memory in KiB
+  ansible.builtin.assert:
+    that:
+      - jb_capability_node.metadata.name == inventory_hostname
+      - not jb_capability_node.spec.unschedulable | default(false)
+      - jb_capability_node.status.conditions | selectattr('type', 'equalto', 'Ready') | selectattr('status', 'equalto', 'True') | length == 1
+      - jb_capability_node.status.allocatable.memory is match('^[0-9]+Ki$')
+
+- name: Calculate allocatable memory in MiB
+  ansible.builtin.set_fact:
+    jb_capability_memory_mib: "{{ (jb_capability_node.status.allocatable.memory | regex_replace('Ki$', '') | int) // 1024 }}"
