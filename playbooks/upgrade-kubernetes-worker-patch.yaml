@@ -18,12 +18,14 @@
               - hostvars[jb_drain_host].jb_k8s_preflight_passed | default(false) | bool
               - hostvars[jb_drain_host].jb_k8s_master_validated | default(false) | bool
             fail_msg: Run the complete upgrade-kubernetes-patch.yaml playbook against the reviewed inventory.
+          when: "'workflow' not in jb_k8s_disabled_checks"
 
         - name: Require the previous worker recovered before this stage
           ansible.builtin.assert:
             that:
               - not (hostvars[jb_drain_host].jb_k8s_worker_stage_incomplete | default(false) | bool)
             fail_msg: The previous worker did not complete recovery; stop and inspect it before continuing.
+          when: "'workflow' not in jb_k8s_disabled_checks"
 
         - name: Mark selected worker stage in progress
           ansible.builtin.set_fact:
@@ -38,18 +40,19 @@
           ansible.builtin.include_tasks: tasks/k8s-patch-package-preflight.yaml
 
         - name: Validate cluster and workload-specific drain prerequisites
-          become: true
-          become_user: root
-          ansible.builtin.script:
-            cmd: >-
-              ../scripts/kubernetes-patch-gate.py before --node {{ inventory_hostname | quote }} --config {{ jb_k8s_gate_config | to_json | quote }}
-              --baseline {{ hostvars[jb_drain_host].jb_k8s_baseline_path | quote }}
-            executable: /usr/bin/python3
-          delegate_to: "{{ jb_drain_host }}"
-          changed_when: false
+          ansible.builtin.include_tasks: tasks/k8s-patch-gate.yaml
+          loop: "{{ jb_k8s_cluster_categories }}"
+          loop_control:
+            loop_var: jb_k8s_gate_category
+          vars:
+            jb_k8s_gate_phase: before
+            jb_k8s_gate_node: "{{ inventory_hostname }}"
+            jb_k8s_gate_baseline: "{{ hostvars[jb_drain_host].jb_k8s_baseline_path | default('') }}"
 
         - name: Verify optional controller-side drain context before cordoning
-          when: jb_k8s_controller_drain_context | length > 0
+          when:
+            - "'controller-context' not in jb_k8s_disabled_checks"
+            - jb_k8s_controller_drain_context | length > 0
           block:
             - name: Read target node UID from the master
               become: true
@@ -70,6 +73,7 @@
 
             - name: Confirm both contexts identify the same Kubernetes node
               ansible.builtin.assert:
+                success_msg: "Both contexts identify node UID {{ jb_k8s_master_node_uid.stdout }}"
                 that:
                   - jb_k8s_master_node_uid.stdout | length > 0
                   - jb_k8s_controller_node_uid.stdout == jb_k8s_master_node_uid.stdout
@@ -78,12 +82,16 @@
             - name: Verify controller context is authorized to evict pods and patch the node
               become: false
               ansible.builtin.command: >-
-                kubectl --context {{ jb_k8s_controller_drain_context | quote }} auth can-i {{ item }} --quiet
+                kubectl --context {{ jb_k8s_controller_drain_context | quote }} auth can-i {{ item }}
               loop:
                 - create pods --subresource=eviction --all-namespaces
                 - patch nodes/{{ inventory_hostname }}
               delegate_to: localhost
               changed_when: false
+
+            - name: Report controller authorization
+              ansible.builtin.debug:
+                msg: "Controller context can create Evictions and patch {{ inventory_hostname }}."
 
         - name: Cordon the selected worker
           become: true
@@ -93,14 +101,13 @@
           changed_when: true
 
         - name: Verify final placement, PDBs and Ceph safe-to-stop after cordon
-          become: true
-          become_user: root
-          ansible.builtin.script:
-            cmd: >-
-              ../scripts/kubernetes-patch-gate.py drain --node {{ inventory_hostname | quote }} --config {{ jb_k8s_gate_config | to_json | quote }}
-            executable: /usr/bin/python3
-          delegate_to: "{{ jb_drain_host }}"
-          changed_when: false
+          ansible.builtin.include_tasks: tasks/k8s-patch-gate.yaml
+          loop: "{{ jb_k8s_drain_categories }}"
+          loop_control:
+            loop_var: jb_k8s_gate_category
+          vars:
+            jb_k8s_gate_phase: drain
+            jb_k8s_gate_node: "{{ inventory_hostname }}"
 
         - name: Drain through the master when no controller context is provided
           when: jb_k8s_controller_drain_context | length == 0
@@ -113,12 +120,25 @@
                 kubectl --kubeconfig=/etc/kubernetes/admin.conf drain {{ inventory_hostname }}
                 --ignore-daemonsets --delete-emptydir-data --dry-run=server --timeout=2m
               changed_when: false
+              when: "'drain-rehearsal' not in jb_k8s_disabled_checks"
+              register: jb_k8s_drain_rehearsal
+
+            - name: Report rehearse server-side eviction after cordon
+              ansible.builtin.debug:
+                var: jb_k8s_drain_rehearsal.stdout_lines
+              when: jb_k8s_drain_rehearsal is defined and jb_k8s_drain_rehearsal is not skipped
 
             - name: Drain using the normal Eviction API, with approved emptyDir discard
               ansible.builtin.command: >-
                 kubectl --kubeconfig=/etc/kubernetes/admin.conf drain {{ inventory_hostname }}
                 --ignore-daemonsets --delete-emptydir-data --timeout=30m
               changed_when: true
+              register: jb_k8s_remote_drain
+
+            - name: Report drain using the normal eviction api, with approved emptydir discard
+              ansible.builtin.debug:
+                var: jb_k8s_remote_drain.stdout_lines
+              when: jb_k8s_remote_drain is defined and jb_k8s_remote_drain is not skipped
 
         - name: Drain directly through the verified operator context
           when: jb_k8s_controller_drain_context | length > 0
@@ -130,12 +150,25 @@
                 kubectl --context {{ jb_k8s_controller_drain_context | quote }} drain {{ inventory_hostname }}
                 --ignore-daemonsets --delete-emptydir-data --dry-run=server --timeout=2m
               changed_when: false
+              when: "'drain-rehearsal' not in jb_k8s_disabled_checks"
+              register: jb_k8s_controller_rehearsal
+
+            - name: Report rehearse server-side eviction from the controller
+              ansible.builtin.debug:
+                var: jb_k8s_controller_rehearsal.stdout_lines
+              when: jb_k8s_controller_rehearsal is defined and jb_k8s_controller_rehearsal is not skipped
 
             - name: Drain from the controller using the normal Eviction API
               ansible.builtin.command: >-
                 kubectl --context {{ jb_k8s_controller_drain_context | quote }} drain {{ inventory_hostname }}
                 --ignore-daemonsets --delete-emptydir-data --timeout=30m
               changed_when: true
+              register: jb_k8s_local_drain
+
+            - name: Report drain from the controller using the normal eviction api
+              ansible.builtin.debug:
+                var: jb_k8s_local_drain.stdout_lines
+              when: jb_k8s_local_drain is defined and jb_k8s_local_drain is not skipped
 
         - name: Read pods still placed on the target worker
           become: true
@@ -145,6 +178,7 @@
           delegate_to: "{{ jb_drain_host }}"
           register: jb_k8s_node_pods
           changed_when: false
+          when: "'drain-completion' not in jb_k8s_disabled_checks"
 
         - name: Reject remaining nonterminal ordinary pods
           ansible.builtin.assert:
@@ -154,9 +188,15 @@
                 (item.metadata.ownerReferences | default([]) | selectattr('kind', 'equalto', 'DaemonSet') | list | length > 0)
                 or 'kubernetes.io/config.mirror' in (item.metadata.annotations | default({}))
             fail_msg: "Drain is incomplete: {{ item.metadata.namespace }}/{{ item.metadata.name }}"
-          loop: "{{ (jb_k8s_node_pods.stdout | from_json)['items'] }}"
+          loop: "{{ ((jb_k8s_node_pods.stdout | default('{}')) | from_json).get('items', []) }}"
           loop_control:
             label: "{{ item.metadata.namespace }}/{{ item.metadata.name }}"
+          when: "'drain-completion' not in jb_k8s_disabled_checks"
+
+        - name: Report completed drain check
+          ansible.builtin.debug:
+            msg: "No ordinary nonterminal pods remain on {{ inventory_hostname }}."
+          when: "'drain-completion' not in jb_k8s_disabled_checks"
 
         - name: Upgrade kubeadm and Kubernetes packages on the selected worker
           ansible.builtin.include_tasks: tasks/k8s-patch-packages.yaml
@@ -169,15 +209,14 @@
           changed_when: true
 
         - name: Verify cluster, network, database and storage recovery
-          become: true
-          become_user: root
-          ansible.builtin.script:
-            cmd: >-
-              ../scripts/kubernetes-patch-gate.py after --node {{ inventory_hostname | quote }} --config {{ jb_k8s_gate_config | to_json | quote }}
-              --baseline {{ hostvars[jb_drain_host].jb_k8s_baseline_path | quote }}
-            executable: /usr/bin/python3
-          delegate_to: "{{ jb_drain_host }}"
-          changed_when: false
+          ansible.builtin.include_tasks: tasks/k8s-patch-gate.yaml
+          loop: "{{ jb_k8s_cluster_categories | reject('in', jb_k8s_placement_categories) | list }}"
+          loop_control:
+            loop_var: jb_k8s_gate_category
+          vars:
+            jb_k8s_gate_phase: after
+            jb_k8s_gate_node: "{{ inventory_hostname }}"
+            jb_k8s_gate_baseline: "{{ hostvars[jb_drain_host].jb_k8s_baseline_path | default('') }}"
 
         - name: Exercise RBD provision, remount and snapshot recovery on upgraded worker
           become: true
@@ -188,17 +227,23 @@
             executable: /usr/bin/python3
           delegate_to: "{{ jb_drain_host }}"
           changed_when: true
+          when: "'rbd-canary' not in jb_k8s_disabled_checks"
+          register: jb_k8s_rbd_result
+
+        - name: Report exercise rbd provision, remount and snapshot recovery on upgraded worker
+          ansible.builtin.debug:
+            var: jb_k8s_rbd_result.stdout_lines
+          when: jb_k8s_rbd_result is defined and jb_k8s_rbd_result is not skipped
 
         - name: Recheck recovery after storage validation before advancing
-          become: true
-          become_user: root
-          ansible.builtin.script:
-            cmd: >-
-              ../scripts/kubernetes-patch-gate.py after --node {{ inventory_hostname | quote }} --config {{ jb_k8s_gate_config | to_json | quote }}
-              --baseline {{ hostvars[jb_drain_host].jb_k8s_baseline_path | quote }}
-            executable: /usr/bin/python3
-          delegate_to: "{{ jb_drain_host }}"
-          changed_when: false
+          ansible.builtin.include_tasks: tasks/k8s-patch-gate.yaml
+          loop: "{{ jb_k8s_cluster_categories | reject('in', jb_k8s_placement_categories) | list }}"
+          loop_control:
+            loop_var: jb_k8s_gate_category
+          vars:
+            jb_k8s_gate_phase: after
+            jb_k8s_gate_node: "{{ inventory_hostname }}"
+            jb_k8s_gate_baseline: "{{ hostvars[jb_drain_host].jb_k8s_baseline_path | default('') }}"
 
         - name: Mark worker stage recovered after all validation checks
           ansible.builtin.set_fact:

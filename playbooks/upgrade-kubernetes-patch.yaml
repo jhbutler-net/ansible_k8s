@@ -7,6 +7,9 @@
     - vars/k8s.yaml
     - vars/k8s-patch.yaml
   tasks:
+    - name: Report check configuration
+      ansible.builtin.include_tasks: tasks/k8s-patch-check-options.yaml
+
     - name: Confirm full inventory and no check-mode execution
       ansible.builtin.assert:
         that:
@@ -22,6 +25,7 @@
         fail_msg: >-
           Invoke against the complete reviewed inventory without --limit or --check.
           Reusing a completed preflight is allowed only in approved apply mode.
+      when: "'workflow' not in jb_k8s_disabled_checks"
 
     - name: Run host package and system preflight
       when: not (jb_k8s_preflight_completed | bool)
@@ -55,9 +59,11 @@
 
         - name: Check approved same-minor control-plane target
           ansible.builtin.assert:
+            success_msg: "API version {{ (jb_k8s_api_version.stdout | from_json).serverVersion.gitVersion }} is within the approved range."
             that:
               - (jb_k8s_api_version.stdout | from_json).serverVersion.gitVersion.startswith('v' ~ jb_k8s_install_version ~ '.')
               - (jb_k8s_api_version.stdout | from_json).serverVersion.gitVersion is version(jb_k8s_target_version, '<=')
+          when: "'control-plane-config' not in jb_k8s_disabled_checks"
 
         - name: Read kubeadm ClusterConfiguration
           ansible.builtin.command: kubectl --kubeconfig=/etc/kubernetes/admin.conf get configmap kubeadm-config -n kube-system -o json
@@ -73,6 +79,7 @@
             kubectl --kubeconfig=/etc/kubernetes/admin.conf get pod kube-apiserver-{{ inventory_hostname }} -n kube-system -o json
           changed_when: false
           register: jb_k8s_apiserver
+          when: "'control-plane-config' not in jb_k8s_disabled_checks"
 
         - name: Check API audiences, issuer, disabled kube-proxy and local etcd
           ansible.builtin.assert:
@@ -84,64 +91,86 @@
               - ('--api-audiences=' ~ (jb_k8s_api_audiences | join(','))) in (jb_k8s_apiserver.stdout | from_json).spec.containers[0].command
               - >-
                 '--service-account-issuer=https://kubernetes.default.svc.cluster.local' in (jb_k8s_apiserver.stdout | from_json).spec.containers[0].command
+            success_msg: "kubeadm configuration, endpoint, issuer, API audiences, local etcd and kube-proxy settings verified."
             fail_msg: Unexpected kubeadm configuration or API audiences; resolve drift before upgrading.
+          when: "'control-plane-config' not in jb_k8s_disabled_checks"
 
         - name: Run initial cluster and certificate preflight
           when: not (jb_k8s_preflight_completed | bool)
           block:
-            - name: Verify kubeadm certificate validity
-              ansible.builtin.command: kubeadm certs check-expiration -o json
-              changed_when: false
-              register: jb_k8s_certificates
+            - name: Check certificates
+              when: "'certificates' not in jb_k8s_disabled_checks"
+              block:
+                - name: Verify kubeadm certificate validity
+                  ansible.builtin.command: kubeadm certs check-expiration -o json
+                  changed_when: false
+                  register: jb_k8s_certificates
 
-            - name: Parse kubeadm certificate expiration report
-              ansible.builtin.set_fact:
-                jb_k8s_certificate_report: "{{ jb_k8s_certificates.stdout | from_json }}"
+                - name: Parse kubeadm certificate expiration report
+                  ansible.builtin.set_fact:
+                    jb_k8s_certificate_report: "{{ jb_k8s_certificates.stdout | from_json }}"
 
-            - name: Require certificate and CA entries in kubeadm report
-              ansible.builtin.assert:
-                that:
-                  - jb_k8s_certificate_report.kind == 'CertificateExpirationInfo'
-                  - jb_k8s_certificate_report.certificates | default([]) | length > 0
-                  - jb_k8s_certificate_report.certificateAuthorities | default([]) | length > 0
+                - name: Require certificate and CA entries in kubeadm report
+                  ansible.builtin.assert:
+                    that:
+                      - jb_k8s_certificate_report.kind == 'CertificateExpirationInfo'
+                      - jb_k8s_certificate_report.certificates | default([]) | length > 0
+                      - jb_k8s_certificate_report.certificateAuthorities | default([]) | length > 0
 
-            - name: Verify certificates have not expired
-              ansible.builtin.assert:
-                that:
-                  - item.missing is defined and not (item.missing | bool)
-                  - item.residualTime is defined and item.residualTime is number
-                  - item.residualTime > 0
-                fail_msg: >-
-                  Certificate {{ item.name }} is missing, expired or has an invalid residual time:
-                  missing={{ item.missing | default('unknown') }}, residualTime={{ item.residualTime | default('unknown') }}.
-              loop: "{{ jb_k8s_certificate_report.certificates + jb_k8s_certificate_report.certificateAuthorities }}"
-              loop_control:
-                label: "{{ item.name }}"
-              # kubeadm generates this optional break-glass kubeconfig only on the init node.
-              when: item.name != 'super-admin.conf' or not (item.missing | default(false) | bool)
+                - name: Verify certificates have not expired
+                  ansible.builtin.assert:
+                    success_msg: "{{ item.name }} expires {{ item.expirationDate }} ({{ item.residualTime }} seconds remaining)"
+                    that:
+                      - item.missing is defined and not (item.missing | bool)
+                      - item.residualTime is defined and item.residualTime is number
+                      - item.residualTime > 0
+                    fail_msg: >-
+                      Certificate {{ item.name }} is missing, expired or has an invalid residual time:
+                      missing={{ item.missing | default('unknown') }}, residualTime={{ item.residualTime | default('unknown') }}.
+                  loop: "{{ (jb_k8s_certificate_report.certificates | default([])) + (jb_k8s_certificate_report.certificateAuthorities | default([])) }}"
+                  loop_control:
+                    label: "{{ item.name }}"
+                  # kubeadm generates this optional break-glass kubeconfig only on the init node.
+                  when: item.name != 'super-admin.conf' or not (item.missing | default(false) | bool)
 
             - name: Check cluster, Ceph, backup, availability and recovery prerequisites
-              ansible.builtin.script:
-                cmd: >-
-                  ../scripts/kubernetes-patch-gate.py preflight --config {{ jb_k8s_gate_config | to_json | quote }}
-                  {{ '--baseline ' ~ (jb_k8s_baseline_path | quote) if jb_k8s_apply | bool else '' }}
-                executable: /usr/bin/python3
-              changed_when: false
+              ansible.builtin.include_tasks: tasks/k8s-patch-gate.yaml
+              loop: "{{ jb_k8s_cluster_categories }}"
+              loop_control:
+                loop_var: jb_k8s_gate_category
+              vars:
+                jb_k8s_gate_phase: preflight
+                jb_k8s_gate_baseline: "{{ jb_k8s_baseline_path if jb_k8s_apply | bool else '' }}"
 
             - name: Rehearse server-side drains on every worker before the control-plane upgrade
               ansible.builtin.command: >-
                 kubectl --kubeconfig=/etc/kubernetes/admin.conf drain {{ item }} --ignore-daemonsets --delete-emptydir-data --dry-run=server --timeout=2m
               loop: "{{ groups['patch-workers'] }}"
               changed_when: false
+              when: "'drain-rehearsal' not in jb_k8s_disabled_checks"
+              register: jb_k8s_rehearsal_result
+
+            - name: Report rehearse server-side drains on every worker before the control-plane upgrade
+              ansible.builtin.debug:
+                var: jb_k8s_rehearsal_result.results | map(attribute='stdout_lines') | list
+              when: jb_k8s_rehearsal_result is defined and jb_k8s_rehearsal_result is not skipped
 
         - name: Capture current workload and PVC identities after completed preflight
-          when: jb_k8s_preflight_completed | bool
+          when:
+            - "'baseline' not in jb_k8s_disabled_checks"
+            - jb_k8s_preflight_completed | bool
           ansible.builtin.script:
             cmd: >-
               ../scripts/kubernetes-patch-gate.py capture --config {{ jb_k8s_gate_config | to_json | quote }}
               --baseline {{ jb_k8s_baseline_path | quote }}
             executable: /usr/bin/python3
           changed_when: true
+          register: jb_k8s_capture_result
+
+        - name: Report capture current workload and pvc identities after completed preflight
+          ansible.builtin.debug:
+            var: jb_k8s_capture_result.stdout_lines
+          when: jb_k8s_capture_result is defined and jb_k8s_capture_result is not skipped
 
         - name: Mark complete preflight for the rest of this run
           ansible.builtin.set_fact:
@@ -162,9 +191,15 @@
           register: jb_k8s_master_installed
           failed_when: >-
             jb_k8s_master_installed.rc != 0 or
-            not jb_k8s_master_installed.stdout.startswith(jb_k8s_install_version ~ '.') or
-            not (jb_k8s_master_installed.stdout.split('-')[0] is version(jb_k8s_package_version.split('-')[0], '<='))
+            ('package-versions' not in jb_k8s_disabled_checks and
+            (not jb_k8s_master_installed.stdout.startswith(jb_k8s_install_version ~ '.') or
+            not (jb_k8s_master_installed.stdout.split('-')[0] is version(jb_k8s_package_version.split('-')[0], '<='))))
           loop: "{{ jb_k8s_packages }}"
+
+        - name: Report read current control-plane package versions for upgrade
+          ansible.builtin.debug:
+            var: jb_k8s_master_installed.results | map(attribute='stdout') | list
+          when: jb_k8s_master_installed is defined and jb_k8s_master_installed is not skipped
 
         - name: Require protected controller-side backup destination
           ansible.builtin.assert:
@@ -174,6 +209,7 @@
               - (jb_k8s_local_backup_dir | default('')) != '/'
               - not (jb_k8s_local_backup_dir | default('')).startswith(playbook_dir | dirname)
             fail_msg: Supply an absolute private off-host backup destination via jb_k8s_local_backup_dir.
+          when: "'workflow' not in jb_k8s_disabled_checks"
 
         - name: Create private off-host backup directory
           ansible.builtin.file:
@@ -189,8 +225,15 @@
           ansible.builtin.script:
             cmd: >-
               ../scripts/kubernetes-patch-gate.py backup --directory /var/backups/kubernetes-patch/{{ jb_k8s_backup_run }}
+              --config {{ jb_k8s_gate_config | to_json | quote }}
             executable: /usr/bin/python3
           changed_when: true
+          register: jb_k8s_backup_result
+
+        - name: Report create and verify etcd snapshot, offline restore and host configuration backup
+          ansible.builtin.debug:
+            var: jb_k8s_backup_result.stdout_lines
+          when: jb_k8s_backup_result is defined and jb_k8s_backup_result is not skipped
 
         - name: Fetch protected recovery artifacts and validate checksums
           become: true
@@ -199,11 +242,17 @@
             src: "/var/backups/kubernetes-patch/{{ jb_k8s_backup_run }}/{{ item }}"
             dest: "{{ jb_k8s_local_backup_dir }}/{{ jb_k8s_backup_run }}/{{ item }}"
             flat: true
-            validate_checksum: true
+            validate_checksum: "{{ 'backup-validation' not in jb_k8s_disabled_checks }}"
           loop:
             - etcd.db
             - host-config.tar.gz
           no_log: true
+
+        - name: Report off-host backup transfer
+          ansible.builtin.debug:
+            msg: >-
+              Recovery artifacts transferred; checksum verification
+              {{ 'disabled by operator' if 'backup-validation' in jb_k8s_disabled_checks else 'passed' }}.
 
         - name: Restrict fetched recovery artifacts
           ansible.builtin.file:
@@ -224,6 +273,13 @@
             executable: /usr/bin/python3
           loop: "{{ jb_k8s_canary_workers }}"
           changed_when: true
+          when: "'rbd-canary' not in jb_k8s_disabled_checks"
+          register: jb_k8s_canary_result
+
+        - name: Report verify rbd baseline on both worker architectures
+          ansible.builtin.debug:
+            var: jb_k8s_canary_result.results | map(attribute='stdout_lines') | list
+          when: jb_k8s_canary_result is defined and jb_k8s_canary_result is not skipped
 
         - name: Persist API audiences in kubeadm configuration without replacing other arguments
           become: true
@@ -276,6 +332,7 @@
           until: >-
             jb_k8s_apiserver_after.rc == 0 and
             ('--api-audiences=' ~ (jb_k8s_api_audiences | join(','))) in (jb_k8s_apiserver_after.stdout | from_json).spec.containers[0].command
+          when: "'control-plane-config' not in jb_k8s_disabled_checks"
 
         - name: Confirm kube-proxy remains disabled
           become: true
@@ -285,16 +342,22 @@
           changed_when: false
           register: jb_k8s_proxy
           failed_when: jb_k8s_proxy.rc != 0 or jb_k8s_proxy.stdout | length != 0
+          when: "'control-plane-config' not in jb_k8s_disabled_checks"
+
+        - name: Report upgraded control-plane configuration
+          ansible.builtin.debug:
+            msg: "API audiences verified; kube-proxy DaemonSet absent."
+          when: "'control-plane-config' not in jb_k8s_disabled_checks"
 
         - name: Validate control-plane and whole-cluster recovery
-          become: true
-          become_user: root
-          ansible.builtin.script:
-            cmd: >-
-              ../scripts/kubernetes-patch-gate.py after --node {{ inventory_hostname | quote }} --config {{ jb_k8s_gate_config | to_json | quote }}
-              --baseline {{ jb_k8s_baseline_path | quote }}
-            executable: /usr/bin/python3
-          changed_when: false
+          ansible.builtin.include_tasks: tasks/k8s-patch-gate.yaml
+          loop: "{{ jb_k8s_cluster_categories | reject('in', jb_k8s_placement_categories) | list }}"
+          loop_control:
+            loop_var: jb_k8s_gate_category
+          vars:
+            jb_k8s_gate_phase: after
+            jb_k8s_gate_node: "{{ inventory_hostname }}"
+            jb_k8s_gate_baseline: "{{ jb_k8s_baseline_path }}"
 
         - name: Mark control-plane upgrade accepted by validation
           ansible.builtin.set_fact:

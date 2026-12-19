@@ -218,6 +218,7 @@ def check_request_headroom(nodes, pods, workers):
                 used + movable <= capacity,
                 f"Insufficient aggregate {resource} request headroom to drain {target}",
             )
+            print(f"{target}: {resource} requested={used + movable}, allocatable={capacity}")
 
 
 def check_eviction_policy(config, workers, pods, deployments, statefulsets, clusters):
@@ -389,12 +390,14 @@ def etcd_health():
     for tool in ("etcdctl", "etcdutl"):
         version = etcd_tool(image, tool, "version").splitlines()[0].split()[-1]
         require(version == server_version, f"{tool} {version} does not match etcd {server_version}")
+    print(f"etcd {server_version}: member healthy at {endpoint}, peer {expected_peer}; no alarms; tools matched")
     return image
 
 
-def backup(directory):
+def backup(directory, config=None):
     """Create a private host backup; prove the etcd snapshot is restorable offline."""
-    image = etcd_health()
+    config = config or {}
+    image = etcd_health() if enabled(config, "etcd") else etcd_image()
     directory = Path(directory)
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     os.umask(0o077)
@@ -404,20 +407,24 @@ def backup(directory):
         online=True, directory=directory, timeout=900,
     )
     snapshot.chmod(0o600)
-    etcd_tool(
-        image, "etcdutl", "snapshot", "status", "/backup/etcd.db", "-w", "json",
-        directory=directory,
-    )
-    with tempfile.TemporaryDirectory(dir=directory, prefix="restore-check-") as temporary:
-        restored = Path(temporary) / "data"
+    if enabled(config, "backup-validation"):
         etcd_tool(
-            image, "etcdutl", "snapshot", "restore", "/backup/etcd.db", "--data-dir",
-            f"/backup/{Path(temporary).name}/data", directory=directory, timeout=900,
+            image, "etcdutl", "snapshot", "status", "/backup/etcd.db", "-w", "json",
+            directory=directory,
         )
-        require(
-            (restored / "member/snap/db").is_file(),
-            "Offline etcd restore did not produce a database",
-        )
+        with tempfile.TemporaryDirectory(dir=directory, prefix="restore-check-") as temporary:
+            restored = Path(temporary) / "data"
+            etcd_tool(
+                image, "etcdutl", "snapshot", "restore", "/backup/etcd.db", "--data-dir",
+                f"/backup/{Path(temporary).name}/data", directory=directory, timeout=900,
+            )
+            require(
+                (restored / "member/snap/db").is_file(),
+                "Offline etcd restore did not produce a database",
+            )
+        print("Snapshot status and offline etcd restore verified.")
+    else:
+        print("[SKIP] backup-validation: disabled by operator")
     run(
         [
             "tar",
@@ -433,7 +440,7 @@ def backup(directory):
         timeout=900,
     )
     print(
-        f"Validated etcd snapshot and offline restore using {image}; protected the host configuration."
+        f"Saved etcd snapshot using {image}; protected the host configuration."
     )
 
 
@@ -474,28 +481,36 @@ def storage(config, node=None):
     osd_df = json.loads(ceph(config, "osd", "df", "-f", "json"))
     for osd in osd_df["nodes"]:
         if osd.get("type") == "osd":
+            print(f"OSD {osd['id']}: {osd['utilization']}% utilized")
             require(
                 osd["utilization"] < int(config["max_osd_utilization_percent"]),
                 f"OSD {osd['id']} exceeds approved utilization",
             )
+    print(f"Ceph {status['health']['status']}; warnings={sorted(checks)}; quorum={status['quorum']}; "
+          f"OSDs up/in={osds['num_up_osds']}/{osds['num_in_osds']}; PGs active+clean={pgmap['num_pgs']}")
     if node:
-        osd_ids = []
-        mon_ids = []
-        for pod in items("pods", "rook-ceph"):
-            if (
-                pod["spec"].get("nodeName") != node
-                or pod["status"]["phase"] != "Running"
-            ):
-                continue
-            labels = pod["metadata"].get("labels", {})
-            if labels.get("app") == "rook-ceph-osd":
-                osd_ids.append(labels["ceph-osd-id"])
-            if labels.get("app") == "rook-ceph-mon":
-                mon_ids.append(labels["mon"])
-        if osd_ids:
-            ceph(config, "osd", "ok-to-stop", *sorted(set(osd_ids)))
-        if mon_ids:
-            ceph(config, "mon", "ok-to-stop", *sorted(set(mon_ids)))
+        safe_to_stop(config, node)
+
+
+def safe_to_stop(config, node):
+    osd_ids = []
+    mon_ids = []
+    for pod in items("pods", "rook-ceph"):
+        if (
+            pod["spec"].get("nodeName") != node
+            or pod["status"]["phase"] != "Running"
+        ):
+            continue
+        labels = pod["metadata"].get("labels", {})
+        if labels.get("app") == "rook-ceph-osd":
+            osd_ids.append(labels["ceph-osd-id"])
+        if labels.get("app") == "rook-ceph-mon":
+            mon_ids.append(labels["mon"])
+    if osd_ids:
+        ceph(config, "osd", "ok-to-stop", *sorted(set(osd_ids)))
+    if mon_ids:
+        ceph(config, "mon", "ok-to-stop", *sorted(set(mon_ids)))
+    print(f"{node}: Ceph safe-to-stop passed for OSDs {osd_ids}, monitors {mon_ids}")
 
 
 def velero(config):
@@ -548,6 +563,7 @@ def velero(config):
         ),
         "Approved application-data restore record is not complete",
     )
+    print(f"Velero: {len(locations)} locations Available; latest backup {latest}; verified restore {config['verified_restore']}")
 
 
 def check_singletons(config, clusters):
@@ -630,27 +646,47 @@ def baseline_groups():
 def capture_baseline(config, baseline_path):
     """Capture recovery identities without rerunning a completed preflight."""
     require(baseline_path, "A baseline destination is required")
-    nodes = items("nodes")
-    require(
-        {obj["metadata"]["name"] for obj in nodes} == set(config["nodes"]),
-        "Live node inventory differs from approved inventory",
-    )
-    require(
-        all(ready(obj) and not obj["spec"].get("unschedulable") for obj in nodes),
-        "Node readiness or scheduling state changed since preflight",
-    )
+    if enabled(config, "node-state"):
+        nodes = items("nodes")
+        require(
+            {obj["metadata"]["name"] for obj in nodes} == set(config["nodes"]),
+            "Live node inventory differs from approved inventory",
+        )
+        require(
+            all(ready(obj) and not obj["spec"].get("unschedulable") for obj in nodes),
+            "Node readiness or scheduling state changed since preflight",
+        )
     pvcs = items("persistentvolumeclaims")
-    require(
-        all(obj.get("status", {}).get("phase") == "Bound" for obj in pvcs),
-        "Unbound PVC",
-    )
+    if enabled(config, "pvc"):
+        require(
+            all(obj.get("status", {}).get("phase") == "Bound" for obj in pvcs),
+            "Unbound PVC",
+        )
     inventory_baseline(baseline_groups(), pvcs, baseline_path, "preflight")
     print("Captured current workload and PVC identities after completed preflight.")
 
 
-def cluster_health(config, phase, node, baseline_path=None):
-    kube("get", "--raw=/readyz?verbose")
+def check_api(config, phase, node, baseline_path):
+    print(kube("get", "--raw=/readyz?verbose"))
+    if phase != "preflight":
+        version = json.loads(kube("version", "-o", "json"))["serverVersion"][
+            "gitVersion"
+        ]
+        require(version == config["target"], "Control plane not at target")
+        print(f"API version: {version}")
+    print("API readiness verified.")
+
+
+def check_etcd(config, phase, node, baseline_path):
     etcd_health()
+
+
+def check_nodes(config, phase, node, baseline_path):
+    if phase == "drain":
+        obj = json.loads(kube("get", "node", node, "-o", "json"))
+        require(obj["spec"].get("unschedulable"), f"{node} must be cordoned")
+        print(f"{node}: cordoned")
+        return
     nodes = items("nodes")
     require(
         {obj["metadata"]["name"] for obj in nodes} == set(config["nodes"]),
@@ -675,24 +711,30 @@ def cluster_health(config, phase, node, baseline_path=None):
         )
         if phase == "final" or (phase == "after" and name == node):
             require(version == config["target"], f"{name} is not aligned to target")
-    if phase != "preflight":
-        version = json.loads(kube("version", "-o", "json"))["serverVersion"][
-            "gitVersion"
-        ]
-        require(version == config["target"], "Control plane not at target")
-    groups = baseline_groups()
-    deployments = groups["deployments"]
-    statefulsets = groups["statefulsets"]
-    daemonsets = groups["daemonsets"]
-    clusters = groups["clusters"]
-    check_singletons(config, clusters)
-    if phase in {"preflight", "before"}:
-        workers = set(config["workers"] if phase == "preflight" else [node])
-        pods = items("pods")
-        check_eviction_policy(
-            config, workers, pods, deployments, statefulsets, clusters
-        )
-        check_request_headroom(nodes, pods, workers)
+        print(f"{name}: Ready, schedulable, no pressure, {version}")
+
+
+def check_database_policy(config, phase, node, baseline_path):
+    check_singletons(config, items("clusters.postgresql.cnpg.io"))
+    print(f"Singleton policies verified: {config['singleton_databases']}")
+
+
+def check_evictions(config, phase, node, baseline_path):
+    workers = set(config["workers"] if phase == "preflight" else [node])
+    check_eviction_policy(config, workers, items("pods"), items("deployments"),
+                          items("statefulsets"), items("clusters.postgresql.cnpg.io"))
+    print(f"Eviction policy verified for {sorted(workers)}")
+
+
+def check_capacity(config, phase, node, baseline_path):
+    workers = set(config["workers"] if phase == "preflight" else [node])
+    check_request_headroom(items("nodes"), items("pods"), workers)
+
+
+def check_controllers(config, phase, node, baseline_path):
+    deployments = items("deployments")
+    statefulsets = items("statefulsets")
+    daemonsets = items("daemonsets")
     for obj in deployments + statefulsets:
         desired = obj["spec"].get("replicas", 1)
         require(
@@ -712,6 +754,11 @@ def cluster_health(config, phase, node, baseline_path=None):
             == state.get("updatedNumberScheduled", 0),
             f"DaemonSet incomplete: {identity(ds)}",
         )
+    print(f"Ready: {len(deployments)} deployments, {len(statefulsets)} StatefulSets, {len(daemonsets)} DaemonSets")
+
+
+def check_databases(config, phase, node, baseline_path):
+    clusters = items("clusters.postgresql.cnpg.io")
     for obj in clusters:
         require(
             obj.get("status", {}).get("readyInstances", 0) == obj["spec"]["instances"],
@@ -739,23 +786,35 @@ def cluster_health(config, phase, node, baseline_path=None):
             "BEGIN; CREATE TEMP TABLE jb_patch_probe(v integer); INSERT INTO jb_patch_probe VALUES (1); SELECT v FROM jb_patch_probe; ROLLBACK;",
         )
         require(result == "1", f"CNPG read/write probe failed: {identity(obj)}")
+        print(f"{identity(obj)}: all instances ready; primary {primary} passed read/write probe")
+
+
+def check_pvcs(config, phase, node, baseline_path):
     pvcs = items("persistentvolumeclaims")
     require(
         all(obj.get("status", {}).get("phase") == "Bound" for obj in pvcs),
         "Unbound PVC",
     )
+    print(f"{len(pvcs)} PVCs Bound")
+
+
+def check_secrets(config, phase, node, baseline_path):
     for resource in (
         "externalsecrets.external-secrets.io",
         "secretstores.external-secrets.io",
         "clustersecretstores.external-secrets.io",
     ):
-        objects = groups[resource]
+        objects = items(resource)
         require(
             objects and all(ready(obj) for obj in objects),
             f"{resource} readiness failed",
         )
-    gateways = groups["gateways"]
-    routes = groups["routes"]
+        print(f"{resource}: {len(objects)} ready")
+
+
+def check_gateways(config, phase, node, baseline_path):
+    gateways = items("gateways.gateway.networking.k8s.io")
+    routes = items("httproutes.gateway.networking.k8s.io")
     require(
         len(gateways) >= 2 and all(ready(obj, "Programmed") for obj in gateways),
         "Gateway not Programmed",
@@ -776,6 +835,25 @@ def cluster_health(config, phase, node, baseline_path=None):
             ),
             f"HTTPRoute not ready: {identity(route)}",
         )
+    print(f"{len(gateways)} Gateways programmed; {len(routes)} HTTPRoutes accepted")
+    for probe in config["gateway_probes"]:
+        run(
+            [
+                "curl",
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--max-time",
+                "20",
+                "--resolve",
+                probe["resolve"],
+                probe["url"],
+            ]
+        )
+        print(f"HTTPS probe passed: {probe['url']}")
+
+
+def check_bgp(config, phase, node, baseline_path):
     peers = [
         peer
         for obj in items("ciliumbgpnodeconfigs.cilium.io")
@@ -791,20 +869,10 @@ def cluster_health(config, phase, node, baseline_path=None):
         ),
         "BGP sessions or advertisements not established",
     )
-    for probe in config["gateway_probes"]:
-        run(
-            [
-                "curl",
-                "--fail",
-                "--silent",
-                "--show-error",
-                "--max-time",
-                "20",
-                "--resolve",
-                probe["resolve"],
-                probe["url"],
-            ]
-        )
+    print(f"{len(peers)} BGP peers established with advertisements")
+
+
+def check_metrics(config, phase, node, baseline_path):
     prometheus_path = "/api/v1/namespaces/monitoring/services/http:prometheus-kube-kube-prome-prometheus:9090/proxy/api/v1/query?"
     query = urlencode({"query": 'up{service="prometheus-kube-kube-state-metrics"}'})
     metrics = json.loads(kube("get", "--raw=" + prometheus_path + query))
@@ -815,16 +883,84 @@ def cluster_health(config, phase, node, baseline_path=None):
         and all(float(item["value"][1]) == 1 for item in series),
         "kube-state-metrics Prometheus scrape not healthy",
     )
+    print(f"{len(series)} kube-state-metrics series healthy")
+
+
+def check_services(config, phase, node, baseline_path):
     for command in config["service_probes"]:
         run(command, timeout=120)
-    if phase == "preflight":
-        for worker in config["workers"]:
-            storage(config, worker)
-    else:
-        storage(config, node if phase == "before" else None)
+    print(f"{len(config['service_probes'])} configured service probes passed")
+
+
+def check_ceph_health(config, phase, node, baseline_path):
+    storage(config)
+
+
+def check_ceph_stop(config, phase, node, baseline_path):
+    for worker in config["workers"] if phase == "preflight" else [node]:
+        safe_to_stop(config, worker)
+
+
+def check_velero(config, phase, node, baseline_path):
     velero(config)
-    inventory_baseline(groups, pvcs, baseline_path, phase)
-    print(f"{phase} validation passed ({node or 'cluster'}).")
+
+
+def check_baseline(config, phase, node, baseline_path):
+    require(baseline_path or phase == "preflight", "Recovery baseline path required")
+    if not baseline_path:
+        print("Validation-only preflight: no baseline requested")
+        return
+    inventory_baseline(baseline_groups(), items("persistentvolumeclaims"), baseline_path, phase)
+    print(f"Workload and PVC identities {'captured' if phase == 'preflight' else 'verified'}: {baseline_path or 'validation-only (no baseline)'}")
+
+
+CLUSTER_CHECKS = {
+    "api": check_api,
+    "etcd": check_etcd,
+    "node-state": check_nodes,
+    "database-policy": check_database_policy,
+    "eviction-policy": check_evictions,
+    "capacity": check_capacity,
+    "controllers": check_controllers,
+    "databases": check_databases,
+    "pvc": check_pvcs,
+    "external-secrets": check_secrets,
+    "gateways": check_gateways,
+    "bgp": check_bgp,
+    "metrics": check_metrics,
+    "service-probes": check_services,
+    "ceph-health": check_ceph_health,
+    "ceph-safe-to-stop": check_ceph_stop,
+    "velero": check_velero,
+    "baseline": check_baseline,
+}
+DRAIN_CHECKS = ("node-state", "eviction-policy", "capacity", "ceph-health", "ceph-safe-to-stop")
+PLACEMENT_CHECKS = {"eviction-policy", "capacity", "ceph-safe-to-stop"}
+
+
+def phase_checks(phase):
+    if phase == "drain":
+        return DRAIN_CHECKS
+    return tuple(
+        category for category in CLUSTER_CHECKS
+        if phase in {"preflight", "before"} or category not in PLACEMENT_CHECKS
+    )
+
+
+def enabled(config, category):
+    return category not in config.get("disabled_checks", [])
+
+
+def cluster_health(config, phase, node, baseline_path=None, category=None):
+    categories = phase_checks(phase)
+    require(category is None or category in categories, f"Invalid check for {phase}: {category}")
+    for name in (category,) if category else categories:
+        if not enabled(config, name):
+            print(f"[SKIP] {phase}/{name}: disabled by operator")
+            continue
+        print(f"[START] {phase}/{name}", flush=True)
+        CLUSTER_CHECKS[name](config, phase, node, baseline_path)
+        print(f"[PASS] {phase}/{name}", flush=True)
 
 
 def create_resource(namespace, manifest):
@@ -984,7 +1120,8 @@ def wait_velero(resource, name, timeout):
 
 def final_recovery(config):
     """Run the configured full backup schedule and restore a known RBD marker in an isolated namespace."""
-    velero(config)
+    if enabled(config, "velero"):
+        velero(config)
     suffix = uuid.uuid4().hex[:10]
     source = f"k8s-patch-source-{suffix}"
     destination = f"k8s-patch-restored-{suffix}"
@@ -1090,26 +1227,6 @@ def final_recovery(config):
     )
 
 
-def drain_policy(config, node):
-    obj = json.loads(kube("get", "node", node, "-o", "json"))
-    require(
-        obj["spec"].get("unschedulable"),
-        f"{node} must be cordoned before final drain policy recheck",
-    )
-    pods = items("pods")
-    check_eviction_policy(
-        config,
-        {node},
-        pods,
-        items("deployments"),
-        items("statefulsets"),
-        items("clusters.postgresql.cnpg.io"),
-    )
-    check_request_headroom(items("nodes"), pods, {node})
-    storage(config, node)
-    print(f"Final drain policy and safe-to-stop verified for {node}.")
-
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -1127,6 +1244,7 @@ def main():
         ],
     )
     parser.add_argument("--config", default="{}", type=json.loads)
+    parser.add_argument("--check-category", choices=CLUSTER_CHECKS)
     parser.add_argument("--node")
     parser.add_argument("--directory")
     parser.add_argument("--baseline")
@@ -1134,23 +1252,21 @@ def main():
     if args.phase == "capture":
         capture_baseline(args.config, args.baseline)
     elif args.phase == "backup":
-        backup(args.directory)
+        backup(args.directory, args.config)
     elif args.phase == "canary":
         canary(args.node)
-    elif args.phase == "drain":
-        drain_policy(args.config, args.node)
     elif args.phase == "final-recovery":
         final_recovery(args.config)
     else:
         deadline = time.monotonic() + (600 if args.phase in {"after", "final"} else 0)
         while True:
             try:
-                cluster_health(args.config, args.phase, args.node, args.baseline)
+                cluster_health(args.config, args.phase, args.node, args.baseline, args.check_category)
                 break
             except GateError as error:
                 if time.monotonic() >= deadline:
                     raise
-                print(f"Waiting for recovery: {error}", file=sys.stderr)
+                print(f"Waiting for recovery: {error}", flush=True)
                 time.sleep(15)
 
 

@@ -2,9 +2,12 @@
 
 import importlib.util
 import json
+import io
+from contextlib import redirect_stdout
 from pathlib import Path
 import tempfile
 import unittest
+import yaml
 from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location(
@@ -57,6 +60,39 @@ def pdb():
 
 
 class PatchGateTests(unittest.TestCase):
+    def test_category_lists_match_ansible_and_default_enabled(self):
+        variables = yaml.safe_load(
+            (Path(__file__).resolve().parents[1] / "playbooks/vars/k8s-patch.yaml").read_text()
+        )
+        self.assertEqual(variables["jb_k8s_disabled_checks"], [])
+        self.assertEqual(tuple(variables["jb_k8s_cluster_categories"]), gate.phase_checks("before"))
+        self.assertEqual(tuple(variables["jb_k8s_drain_categories"]), gate.phase_checks("drain"))
+        self.assertEqual(set(variables["jb_k8s_placement_categories"]), gate.PLACEMENT_CHECKS)
+        self.assertTrue(set(gate.CLUSTER_CHECKS) <= set(variables["jb_k8s_check_categories"]))
+
+    def test_category_skip_avoids_check_and_reports_status(self):
+        output = io.StringIO()
+        with patch.dict(gate.CLUSTER_CHECKS, {"ceph-health": unittest.mock.Mock()}) as checks:
+            with redirect_stdout(output):
+                gate.cluster_health(
+                    {"disabled_checks": ["ceph-health"]}, "after", "worker1",
+                    category="ceph-health",
+                )
+                checks["ceph-health"].assert_not_called()
+                gate.cluster_health({}, "after", "worker1", category="ceph-health")
+                checks["ceph-health"].assert_called_once_with({}, "after", "worker1", None)
+        self.assertIn("[SKIP] after/ceph-health", output.getvalue())
+        self.assertIn("[PASS] after/ceph-health", output.getvalue())
+
+    def test_category_failure_still_stops_stage(self):
+        with patch.dict(gate.CLUSTER_CHECKS, {
+            "api": unittest.mock.Mock(side_effect=gate.GateError("unready")),
+            "etcd": unittest.mock.Mock(),
+        }) as checks:
+            with self.assertRaisesRegex(gate.GateError, "unready"):
+                gate.cluster_health({}, "before", "worker1")
+            checks["etcd"].assert_not_called()
+
     def test_etcd_image_uses_ready_cached_digest(self):
         image = "registry.k8s.io/etcd@sha256:" + "a" * 64
         pods = {"items": [{"status": {"containerStatuses": [
