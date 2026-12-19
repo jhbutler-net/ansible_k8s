@@ -32,7 +32,9 @@ all documented prerequisites and the selected policies are satisfied.
   The validation and recovery tools run in temporary containers from the exact
   cached digest of the running etcd image. The expected current image is
   `registry.k8s.io/etcd:3.6.8-0`; preflight checks both tool versions against the
-  live member. Host package installations are unnecessary. The online client
+  live member. Endpoint status and membership use the advertised client URL
+  that kubeadm discovers from the etcd static-pod annotation; health also checks
+  loopback. Host package installations are unnecessary. The online client
   receives host networking and read-only mounts of the healthcheck credentials;
   offline snapshot verification and restore only mount the backup directory.
   Record the image digest and keep it available for recovery. See
@@ -157,6 +159,38 @@ There are no per-node prompts. The playbook:
    actual persistent canary data path.
 
 ## Failure and recovery
+
+### Etcd advertised-address certificate repair
+
+The first kubeadm apply stopped before static-pod upgrade because etcd's server
+and peer certificates from the control-plane migration contain the temporary
+`192.168.88.209` SAN instead of the active `192.168.88.200` address. The API
+remained ready on v1.36.0 and all workers remained unchanged. A validated
+snapshot and configuration archive were captured before this attempt.
+
+The owner-reviewed incident script checks the exact master, versions, single
+member topology and loopback/API health. It uses the existing etcd CA to stage
+and verify new server and peer certificates for the active master address.
+Its `--apply` mode backs up the original certs/keys and static manifest locally,
+briefly stops only the static etcd pod, replaces the two certificate/key pairs,
+starts etcd and checks both the advertised and loopback endpoints and API. If
+health recovery fails, it attempts to restore the original certificate pair.
+The etcd data directory and existing member configuration are preserved.
+
+From the reviewed Ansible checkout, with owner SSH credentials:
+
+```sh
+repair=scripts/repair-tinydev-etcd-sans.py
+uv run ansible -i cluster.yaml masters -b -m script -a "$repair"
+uv run ansible -i cluster.yaml masters -b -m script -a "$repair --apply"
+```
+
+Review the plan output before applying during the approved control-plane
+interruption window. Record the successful advertised endpoint check and the
+protected originals location. Re-run the approved patch apply with the fresh
+recovery backup after this incident is resolved. See
+[kubeadm reconfiguration](https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-reconfigure/)
+and [etcd TLS](https://etcd.io/docs/v3.6/op-guide/security/).
 
 Ansible `any_errors_fatal` and worker `serial: 1` halt the entire play. A failed
 worker drain or incomplete package upgrade leaves the target cordoned; a node
