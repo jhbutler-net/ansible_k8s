@@ -1,0 +1,35 @@
+---
+- name: Read Raspberry Pi model
+  ansible.builtin.command: cat /proc/device-tree/model
+  register: jb_pi_model
+  changed_when: false
+
+- name: Determine supported boot EEPROM generation
+  ansible.builtin.assert:
+    that: jb_pi_model.stdout is search('Raspberry Pi (4 Model|400|5 Model|500|Compute Module [45])')
+    fail_msg: "Review this hardware separately: {{ jb_pi_model.stdout }}"
+
+- name: Read installed and available EEPROM firmware
+  become: true
+  ansible.builtin.command: rpi-eeprom-update
+  register: jb_eeprom_status
+  changed_when: false
+  failed_when: jb_eeprom_status.rc not in [0, 1]
+
+- name: Report firmware status
+  ansible.builtin.debug:
+    var: jb_eeprom_status.stdout_lines
+
+- name: Parse bootloader dates and release stream
+  ansible.builtin.set_fact:
+    jb_eeprom_current: "{{ (jb_eeprom_status.stdout | regex_findall('(?m)^\\s*CURRENT:.*\\(([0-9]+)\\)')) | first | default('0') | int }}"
+    jb_eeprom_latest: "{{ (jb_eeprom_status.stdout | regex_findall('(?m)^\\s*LATEST:.*\\(([0-9]+)\\)')) | first | default('0') | int }}"
+    jb_eeprom_minimum: "{{ 1739232000 if jb_pi_model.stdout is search('Raspberry Pi (5 Model|500|Compute Module 5)') else 1669334400 }}"
+
+- name: Verify updater reported valid timestamps and stable channel
+  ansible.builtin.assert:
+    that:
+      - jb_eeprom_current | int > 0
+      - jb_eeprom_latest | int >= jb_eeprom_current | int
+      - jb_eeprom_status.stdout is search('(?m)^\\s*RELEASE:\\s+(default|stable)\\b')
+    fail_msg: Review updater output, package firmware and release stream before proceeding.
