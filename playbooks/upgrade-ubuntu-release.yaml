@@ -8,6 +8,12 @@
   vars:
     jb_maintenance_mode: inspect
     jb_release_packages: [kubeadm, kubelet, kubectl]
+    jb_release_pin_file: /etc/apt/preferences.d/99-tinydev-release-pins.pref
+    jb_release_pin_versions:
+      kubeadm: "{{ jb_k8s_package_version }}"
+      kubelet: "{{ jb_k8s_package_version }}"
+      kubectl: "{{ jb_k8s_package_version }}"
+      containerd.io: "{{ jb_containerd_package | default(jb_release_versions.results[3].stdout) }}"
   tasks:
     - name: Validate maintenance scope
       ansible.builtin.import_tasks: tasks/maintenance-target.yaml
@@ -107,6 +113,17 @@
           changed_when: false
           register: jb_release_simulation
 
+        - name: Simulate approved candidate pins in scratch preferences using the release upgrader's APT check
+          become: true
+          ansible.builtin.script: >-
+            ../scripts/ubuntu-release-candidates.py --pins {{ jb_release_pin_versions | to_json | quote }} --simulate
+          changed_when: false
+          register: jb_release_pin_simulation
+
+        - name: Report current and simulated release-upgrader blockers
+          ansible.builtin.debug:
+            msg: "{{ jb_release_pin_simulation.stdout | from_json }}"
+
         - name: Check normal LTS release availability
           ansible.builtin.command: do-release-upgrade -c
           environment:
@@ -141,30 +158,122 @@
           ansible.builtin.assert:
             that: jb_release_sources.stdout is not search('noble-proposed|a=noble-proposed')
 
-        - name: Invoke the normal LTS upgrader
+        - name: Require simulated candidate policy clears the upgrader prerequisite
+          ansible.builtin.assert:
+            that:
+              - (jb_release_pin_simulation.stdout | from_json).simulated.blocking | length == 0
+              - (jb_release_pin_simulation.stdout | from_json).simulated.candidates == jb_release_pin_versions
+            fail_msg: Resolve unexpected APT candidates or pending updates before attempting the release upgrade.
+
+        - name: Capture the exact preferences tested by the simulation
+          ansible.builtin.set_fact:
+            jb_release_pin_content: "{{ (jb_release_pin_simulation.stdout | from_json).preferences }}"
+
+        - name: Check dedicated release pin path before creating temporary preferences
           become: true
-          ansible.builtin.command: do-release-upgrade -f DistUpgradeViewNonInteractive
-          environment:
-            LC_ALL: C
-            DEBIAN_FRONTEND: noninteractive
-          async: 14400
-          poll: 60
-          register: jb_release_upgrade
-          changed_when: jb_release_upgrade.rc == 0
+          ansible.builtin.stat:
+            path: "{{ jb_release_pin_file }}"
+            checksum_algorithm: sha256
+            follow: false
+          register: jb_release_pin_existing
+
+        - name: Refuse to overwrite an unrelated preference file
+          ansible.builtin.assert:
+            that: >-
+              not jb_release_pin_existing.stat.exists or
+              (jb_release_pin_existing.stat.isreg and
+              jb_release_pin_existing.stat.checksum == (jb_release_pin_content | hash('sha256')))
+            fail_msg: Existing release preferences differ from reviewed pins; inspect that file before retrying.
+
+        - name: Use the approved held versions as APT candidates during the LTS upgrade
+          block:
+            - name: Install temporary preferences for the four held packages
+              become: true
+              ansible.builtin.copy:
+                content: "{{ jb_release_pin_content }}"
+                dest: "{{ jb_release_pin_file }}"
+                owner: root
+                group: root
+                mode: '0644'
+
+            - name: Check real APT candidates using the normal upgrader's logic
+              become: true
+              ansible.builtin.script: >-
+                ../scripts/ubuntu-release-candidates.py --pins {{ jb_release_pin_versions | to_json | quote }}
+              changed_when: false
+              register: jb_release_real_candidates
+
+            - name: Require no blocking APT upgrades and exact approved candidates
+              ansible.builtin.assert:
+                that:
+                  - (jb_release_real_candidates.stdout | from_json).current.blocking | length == 0
+                  - (jb_release_real_candidates.stdout | from_json).current.candidates == jb_release_pin_versions
+                fail_msg: "Actual APT candidates do not match the approved release package policy: {{ jb_release_real_candidates.stdout }}"
+
+            - name: Invoke the normal LTS upgrader
+              become: true
+              ansible.builtin.command: do-release-upgrade -f DistUpgradeViewNonInteractive
+              environment:
+                LC_ALL: C
+                DEBIAN_FRONTEND: noninteractive
+              async: 14400
+              poll: 60
+              register: jb_release_upgrade
+              changed_when: jb_release_upgrade.rc == 0
+          always:
+            - name: Remove temporary release preferences and preserve package holds
+              become: true
+              ansible.builtin.file:
+                path: "{{ jb_release_pin_file }}"
+                state: absent
+
+        - name: Confirm Raspberry Pi has newly staged boot assets
+          become: true
+          ansible.builtin.command: piboot-try --test
+          changed_when: false
+          when: inventory_hostname in groups.get('pi-workers', []) or
+            (not jb_membership.stat.exists and ansible_facts['architecture'] == 'aarch64')
+          register: jb_release_pi_boot
 
         - name: Reboot into the upgraded operating system
           become: true
           ansible.builtin.reboot:
             reboot_timeout: 1800
+            reboot_command: "{{ 'piboot-try --reboot' if jb_release_pi_boot is not skipped else omit }}"
 
         - name: Collect updated operating system facts
           ansible.builtin.setup:
+
+        - name: Read the actual running kernel after reboot
+          ansible.builtin.command: uname -r
+          changed_when: false
+          register: jb_release_running_kernel
 
         - name: Require Resolute and Linux 7 or newer after reboot
           ansible.builtin.assert:
             that:
               - ansible_facts['distribution_release'] == 'resolute'
-              - ansible_facts['kernel'] is version('7.0', '>=')
+              - jb_release_running_kernel.stdout is version('7.0', '>=')
+
+        - name: Wait for the new Pi boot assets to be promoted
+          become: true
+          ansible.builtin.stat:
+            path: /boot/firmware/new/state
+          register: jb_release_pi_new_state
+          retries: 12
+          delay: 5
+          until: not jb_release_pi_new_state.stat.exists
+          when: jb_release_pi_boot is not skipped
+
+        - name: Read validated Pi boot asset marker
+          become: true
+          ansible.builtin.command: cat /boot/firmware/current/state
+          changed_when: false
+          register: jb_release_pi_state
+          retries: 12
+          delay: 5
+          until: jb_release_pi_state.rc == 0 and jb_release_pi_state.stdout == 'good'
+          when: jb_release_pi_boot is not skipped
 
         - name: Report mandatory post-upgrade package reconciliation
           ansible.builtin.debug:

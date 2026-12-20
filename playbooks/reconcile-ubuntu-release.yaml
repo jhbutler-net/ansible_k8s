@@ -1,0 +1,382 @@
+---
+- name: Reconcile APT sources and runtime on one upgraded unjoined rehearsal host
+  hosts: all
+  serial: 1
+  any_errors_fatal: true
+  vars_files:
+    - vars/k8s.yaml
+  vars:
+    jb_maintenance_mode: inspect
+    jb_noble_containerd_package: 2.4.2-4~ubuntu.24.04~noble
+    jb_containerd_package: 2.4.2-1~ubuntu.26.04~resolute
+    jb_release_packages: [kubeadm, kubelet, kubectl]
+    jb_release_pin_file: /etc/apt/preferences.d/99-tinydev-release-pins.pref
+    jb_dpkg_arch: "{{ 'arm64' if ansible_facts['architecture'] == 'aarch64' else 'amd64' }}"
+    jb_docker_keyring: /etc/apt/keyrings/containerd.asc
+    jb_kubernetes_keyring: /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+    jb_reconcile_sources:
+      - path: /etc/apt/sources.list.d/download_docker_com_linux_ubuntu.sources
+        content: |
+          Types: deb
+          URIs: https://download.docker.com/linux/ubuntu
+          Suites: resolute
+          Components: stable
+          Architectures: {{ jb_dpkg_arch }}
+          Signed-By: {{ jb_docker_keyring }}
+      - path: /etc/apt/sources.list.d/kubernetes.sources
+        content: |
+          Types: deb
+          URIs: https://pkgs.k8s.io/core:/stable:/v1.36/deb/
+          Suites: /
+          Signed-By: {{ jb_kubernetes_keyring }}
+    jb_expected_old_pin: |
+      Package: kubeadm
+      Pin: version {{ jb_k8s_package_version }}
+      Pin-Priority: 999
+
+      Package: kubelet
+      Pin: version {{ jb_k8s_package_version }}
+      Pin-Priority: 999
+
+      Package: kubectl
+      Pin: version {{ jb_k8s_package_version }}
+      Pin-Priority: 999
+
+      Package: containerd.io
+      Pin: version {{ jb_noble_containerd_package }}
+      Pin-Priority: 999
+  tasks:
+    - name: Validate one explicitly named maintenance target
+      ansible.builtin.import_tasks: tasks/maintenance-target.yaml
+
+    - name: Restrict reconciliation to an unjoined Resolute rehearsal host
+      ansible.builtin.assert:
+        that:
+          - jb_maintenance_mode in ['inspect', 'apply']
+          - not jb_membership.stat.exists
+          - ansible_facts['distribution_release'] == 'resolute'
+          - ansible_facts['architecture'] in ['aarch64', 'x86_64']
+          - jb_containerd_package is match('^2\\.4\\.2-.*ubuntu\\.26\\.04.*resolute$')
+        fail_msg: This reconciliation is scoped to the unjoined Ubuntu Resolute rehearsal host.
+
+    - name: Read actual running kernel
+      ansible.builtin.command: uname -r
+      changed_when: false
+      register: jb_reconcile_kernel
+
+    - name: Report running release and kernel
+      ansible.builtin.debug:
+        msg: "{{ ansible_facts['hostname'] }} {{ ansible_facts['distribution_release'] }} {{ jb_reconcile_kernel.stdout }}"
+
+    - name: Require supported kernel before package reconciliation
+      ansible.builtin.assert:
+        that: jb_reconcile_kernel.stdout is version('7.0', '>=')
+        fail_msg: Boot and validate the installed Resolute kernel first, using Pi tryboot if applicable.
+      when: jb_maintenance_mode == 'apply'
+
+    - name: Inspect firmware activation on Raspberry Pi
+      when: ansible_facts['architecture'] == 'aarch64'
+      block:
+        - name: Read accepted boot asset state
+          become: true
+          ansible.builtin.command: cat /boot/firmware/current/state
+          changed_when: false
+          register: jb_reconcile_pi_current
+
+        - name: Inspect pending boot assets
+          become: true
+          ansible.builtin.stat:
+            path: /boot/firmware/new/state
+          register: jb_reconcile_pi_pending
+
+        - name: Report firmware activation markers
+          ansible.builtin.debug:
+            msg:
+              current: '{{ jb_reconcile_pi_current.stdout }}'
+              pending: '{{ jb_reconcile_pi_pending.stat.exists }}'
+
+        - name: Require successful Pi boot asset promotion before applying
+          ansible.builtin.assert:
+            that:
+              - jb_reconcile_pi_current.stdout == 'good'
+              - not jb_reconcile_pi_pending.stat.exists
+          when: jb_maintenance_mode == 'apply'
+
+    - name: Verify package configuration is complete
+      ansible.builtin.command: dpkg --audit
+      changed_when: false
+      register: jb_reconcile_audit
+      failed_when: jb_reconcile_audit.rc != 0 or jb_reconcile_audit.stdout | trim | length != 0
+
+    - name: Inspect installed package versions
+      ansible.builtin.command:
+        argv: [dpkg-query, -W, '-f=${Version}', '{{ item }}']
+        expand_argument_vars: false
+      loop: "{{ jb_release_packages + ['containerd.io'] }}"
+      changed_when: false
+      register: jb_reconcile_versions
+
+    - name: Verify existing Kubernetes and containerd versions
+      ansible.builtin.assert:
+        that:
+          - jb_reconcile_versions.results[:3] | map(attribute='stdout') | unique | list == [jb_k8s_package_version]
+          - jb_reconcile_versions.results[3].stdout in [jb_noble_containerd_package, jb_containerd_package]
+
+    - name: Verify package holds survived the OS upgrade
+      ansible.builtin.command: apt-mark showhold
+      changed_when: false
+      register: jb_reconcile_holds
+      failed_when: >-
+        (jb_release_packages + ['containerd.io']) | difference(jb_reconcile_holds.stdout_lines) | length != 0
+
+    - name: Read preserved containerd configuration checksum
+      become: true
+      ansible.builtin.stat:
+        path: /etc/containerd/config.toml
+        checksum_algorithm: sha256
+      register: jb_reconcile_config
+
+    - name: Require reviewed containerd configuration before package reconciliation
+      ansible.builtin.assert:
+        that:
+          - jb_reconcile_config.stat.exists
+          - jb_reconcile_config.stat.checksum == jb_containerd_config_sha256 | default('')
+      when: jb_maintenance_mode == 'apply'
+
+    - name: Verify existing repository keyrings are available
+      ansible.builtin.stat:
+        path: '{{ item }}'
+      loop: '{{ [jb_docker_keyring, jb_kubernetes_keyring] }}'
+      register: jb_reconcile_keys
+      failed_when: not jb_reconcile_keys.stat.exists or not jb_reconcile_keys.stat.isreg
+
+    - name: Locate active APT source files
+      ansible.builtin.find:
+        paths: /etc/apt/sources.list.d
+        patterns: ['*.list', '*.sources']
+      register: jb_reconcile_lists
+
+    - name: Locate main APT sources file
+      ansible.builtin.stat:
+        path: /etc/apt/sources.list
+      register: jb_reconcile_main_sources
+
+    - name: Identify existing Docker and Kubernetes entries in active source files
+      ansible.builtin.command:
+        argv: >-
+          {{ ['grep', '-lE', 'download\\.docker\\.com/linux/ubuntu|pkgs\\.k8s\\.io/core:/stable:']
+             + (jb_reconcile_lists.files | map(attribute='path') | list)
+             + (['/etc/apt/sources.list'] if jb_reconcile_main_sources.stat.exists else []) }}
+      register: jb_reconcile_existing_sources
+      changed_when: false
+      failed_when: jb_reconcile_existing_sources.rc not in [0, 1]
+      when: jb_reconcile_lists.matched | int > 0 or jb_reconcile_main_sources.stat.exists
+
+    - name: Refuse competing source definitions
+      ansible.builtin.assert:
+        that: >-
+          jb_reconcile_existing_sources.stdout_lines | default([])
+          | difference(jb_reconcile_sources | map(attribute='path') | list) | length == 0
+        fail_msg: Review duplicate or differently owned Docker/Kubernetes source definitions before continuing.
+
+    - name: Inspect intended DEB822 source files before restoring them
+      ansible.builtin.stat:
+        path: '{{ item.path }}'
+        checksum_algorithm: sha256
+        follow: false
+      loop: '{{ jb_reconcile_sources }}'
+      loop_control:
+        label: '{{ item.path }}'
+      register: jb_reconcile_source_stats
+
+    - name: Refuse to overwrite unrelated package sources
+      ansible.builtin.assert:
+        that: >-
+          not item.stat.exists or (item.stat.isreg and item.stat.checksum == (item.item.content | hash('sha256')))
+        fail_msg: 'Review existing source {{ item.item.path }} before modifying its contents.'
+      loop: '{{ jb_reconcile_source_stats.results }}'
+      loop_control:
+        label: '{{ item.item.path }}'
+
+    - name: Check whether a temporary release preference remains
+      become: true
+      ansible.builtin.stat:
+        path: '{{ jb_release_pin_file }}'
+        follow: false
+      register: jb_reconcile_pin
+
+    - name: Require remaining pin to be a regular file
+      ansible.builtin.assert:
+        that: jb_reconcile_pin.stat.isreg
+      when: jb_reconcile_pin.stat.exists
+
+    - name: Read remaining dedicated preference
+      become: true
+      ansible.builtin.slurp:
+        src: '{{ jb_release_pin_file }}'
+      register: jb_reconcile_pin_data
+      when: jb_reconcile_pin.stat.exists
+
+    - name: Confirm remaining preference belongs to this reviewed release operation
+      ansible.builtin.assert:
+        that: (jb_reconcile_pin_data.content | b64decode | trim) == (jb_expected_old_pin | trim)
+        fail_msg: The dedicated preference does not match the approved Noble pin; inspect it before removing.
+      when: jb_reconcile_pin.stat.exists
+
+    - name: Report reconciliation plan
+      ansible.builtin.debug:
+        msg:
+          installed: '{{ jb_reconcile_versions.results | map(attribute="stdout") | list }}'
+          holds: '{{ jb_reconcile_holds.stdout_lines }}'
+          containerd_config_sha256: '{{ jb_reconcile_config.stat.checksum }}'
+          proposed_sources: '{{ jb_reconcile_sources }}'
+          remove_temporary_pin: '{{ jb_reconcile_pin.stat.exists }}'
+
+    - name: Restore approved signed sources and align the Resolute runtime package
+      when: jb_maintenance_mode == 'apply'
+      block:
+        - name: Write reviewed DEB822 source definitions without modifying disabled originals
+          become: true
+          ansible.builtin.copy:
+            dest: '{{ item.path }}'
+            content: '{{ item.content }}'
+            mode: '0644'
+            owner: root
+            group: root
+          loop: '{{ jb_reconcile_sources }}'
+          loop_control:
+            label: '{{ item.path }}'
+
+        - name: Remove only the verified temporary Noble preferences if present
+          become: true
+          ansible.builtin.file:
+            path: '{{ jb_release_pin_file }}'
+            state: absent
+
+        - name: Refresh signed package indexes  # noqa command-instead-of-module
+          become: true
+          ansible.builtin.command: apt-get update --error-on=any
+          changed_when: false
+
+        - name: Read active APT suites after restoring sources
+          ansible.builtin.command: apt-cache policy
+          changed_when: false
+          register: jb_reconcile_policy
+
+        - name: Require only Resolute Ubuntu and stable third party sources
+          ansible.builtin.assert:
+            that: jb_reconcile_policy.stdout is not search('(?m)(?:[/ ]noble(?:[-/ ]|$)|resolute-proposed)')
+
+        - name: Verify Kubernetes patch and exact Resolute Docker build available from their owning repositories
+          ansible.builtin.command: apt-cache madison {{ item }}
+          changed_when: false
+          register: jb_reconcile_madison
+          loop: '{{ jb_release_packages + ["containerd.io"] }}'
+          failed_when: >-
+            jb_reconcile_madison.rc != 0 or not (jb_reconcile_madison.stdout is search(
+            '\\|\\s*' ~ ((jb_containerd_package if item == 'containerd.io' else jb_k8s_package_version) | regex_escape)
+            ~ '\\s*\\|[^\\n]*' ~ ('download\\.docker\\.com/linux/ubuntu resolute/stable' if item == 'containerd.io'
+            else 'pkgs\\.k8s\\.io/core:/stable:/v1\\.36/deb')))
+
+        - name: Simulate the exact runtime transaction and refuse removals or unrelated package installation  # noqa command-instead-of-module
+          ansible.builtin.command:
+            argv: ['apt-get', '-s', '--allow-change-held-packages', '--allow-downgrades', 'install', 'containerd.io={{ jb_containerd_package }}']
+          changed_when: false
+          register: jb_reconcile_simulation
+          failed_when: >-
+            jb_reconcile_simulation.rc != 0 or
+            jb_reconcile_simulation.stdout is search('(?m)^Remv ') or
+            jb_reconcile_simulation.stdout is search('(?m)^Inst (?!containerd\\.io(?:\\s|:))')
+
+        - name: Report exact runtime transaction
+          ansible.builtin.debug:
+            var: jb_reconcile_simulation.stdout_lines
+
+        - name: Switch the held runtime to the reviewed Resolute build
+          when: jb_reconcile_versions.results[3].stdout != jb_containerd_package
+          block:
+            - name: Temporarily unhold containerd only
+              become: true
+              ansible.builtin.dpkg_selections:
+                name: containerd.io
+                selection: install
+
+            - name: Install exact containerd Resolute build
+              become: true
+              ansible.builtin.apt:
+                name: 'containerd.io={{ jb_containerd_package }}'
+                state: present
+                allow_downgrade: true
+                fail_on_autoremove: true
+                force_apt_get: true
+              notify: Restart reconciled containerd
+          always:
+            - name: Reestablish containerd package hold
+              become: true
+              ansible.builtin.dpkg_selections:
+                name: containerd.io
+                selection: hold
+
+        - name: Apply containerd restart before runtime verification
+          ansible.builtin.meta: flush_handlers
+
+        - name: Verify installed versions after reconciliation
+          ansible.builtin.command:
+            argv: [dpkg-query, -W, '-f=${Version}', '{{ item }}']
+            expand_argument_vars: false
+          loop: '{{ jb_release_packages + ["containerd.io"] }}'
+          changed_when: false
+          register: jb_reconcile_final_versions
+          failed_when: >-
+            jb_reconcile_final_versions.rc != 0 or jb_reconcile_final_versions.stdout !=
+            (jb_containerd_package if item == 'containerd.io' else jb_k8s_package_version)
+
+        - name: Verify all four package holds
+          ansible.builtin.command: apt-mark showhold
+          changed_when: false
+          register: jb_reconcile_final_holds
+          failed_when: (jb_release_packages + ['containerd.io']) | difference(jb_reconcile_final_holds.stdout_lines) | length != 0
+
+        - name: Verify containerd config did not change
+          become: true
+          ansible.builtin.stat:
+            path: /etc/containerd/config.toml
+            checksum_algorithm: sha256
+          register: jb_reconcile_final_config
+          failed_when: jb_reconcile_final_config.stat.checksum | default('') != jb_containerd_config_sha256
+
+        - name: Check effective containerd v4 configuration
+          become: true
+          ansible.builtin.command: containerd config dump
+          changed_when: false
+          register: jb_reconcile_runtime
+          failed_when: >-
+            jb_reconcile_runtime.rc != 0 or
+            not (jb_reconcile_runtime.stdout is search('(?m)^version\\s*=\\s*4\\s*$')) or
+            not (jb_reconcile_runtime.stdout is search('SystemdCgroup\\s*=\\s*true'))
+
+        - name: Gather service state
+          ansible.builtin.service_facts:
+
+        - name: Require containerd running
+          ansible.builtin.assert:
+            that: ansible_facts.services['containerd.service'].state == 'running'
+
+        - name: Check package configuration after the runtime transaction
+          ansible.builtin.command: dpkg --audit
+          changed_when: false
+          register: jb_reconcile_final_audit
+          failed_when: jb_reconcile_final_audit.rc != 0 or jb_reconcile_final_audit.stdout | trim | length != 0
+
+        - name: Report final runtime pin and checksum for release verify mode
+          ansible.builtin.debug:
+            msg:
+              jb_containerd_package: '{{ jb_containerd_package }}'
+              jb_containerd_config_sha256: '{{ jb_reconcile_final_config.stat.checksum }}'
+
+  handlers:
+    - name: Restart reconciled containerd
+      become: true
+      ansible.builtin.systemd_service:
+        name: containerd
+        state: restarted
