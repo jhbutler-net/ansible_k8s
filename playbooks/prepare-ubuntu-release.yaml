@@ -1,0 +1,253 @@
+---
+- name: Prepare one unjoined Ubuntu Noble host for the LTS upgrade
+  hosts: all
+  serial: 1
+  any_errors_fatal: true
+  vars_files:
+    - vars/k8s.yaml
+  vars:
+    jb_maintenance_mode: inspect
+    jb_containerd_package: 2.4.2-4~ubuntu.24.04~noble
+    jb_release_packages: [kubeadm, kubelet, kubectl]
+    jb_prepare_packages: "{{ jb_release_packages + ['containerd.io'] }}"
+    jb_prepare_pins:
+      - "kubeadm={{ jb_k8s_package_version }}"
+      - "kubelet={{ jb_k8s_package_version }}"
+      - "kubectl={{ jb_k8s_package_version }}"
+      - "containerd.io={{ jb_containerd_package }}"
+    jb_containerd_platform: "{{ 'linux/arm64/v8' if ansible_facts['architecture'] == 'aarch64' else 'linux/amd64' }}"
+  tasks:
+    - name: Validate one explicitly named maintenance target
+      ansible.builtin.import_tasks: tasks/maintenance-target.yaml
+
+    - name: Restrict package and configuration preparation to an unjoined Noble host
+      ansible.builtin.assert:
+        that:
+          - jb_maintenance_mode in ['inspect', 'apply']
+          - not jb_membership.stat.exists
+          - ansible_facts['distribution_release'] == 'noble'
+          - ansible_facts['architecture'] in ['aarch64', 'x86_64']
+          - jb_containerd_package is match('^2\\.4\\.2-.*ubuntu\\.24\\.04.*noble$')
+        fail_msg: This preparation is only for the unjoined rehearsal host with a reviewed Noble containerd build.
+
+    - name: Inspect Pi firmware
+      ansible.builtin.include_tasks: tasks/pi-eeprom-status.yaml
+      when: ansible_facts['architecture'] == 'aarch64'
+
+    - name: Require supported Pi bootloader
+      ansible.builtin.assert:
+        that: jb_eeprom_current | int >= jb_eeprom_minimum | int
+      when: ansible_facts['architecture'] == 'aarch64'
+
+    - name: Inspect root, boot and firmware filesystem space
+      ansible.builtin.command: >-
+        df -B1 / /var /boot {{ '/boot/firmware' if ansible_facts['architecture'] == 'aarch64' else '' }}
+      register: jb_prepare_space
+      changed_when: false
+
+    - name: Report filesystem availability and require sufficient root space
+      ansible.builtin.assert:
+        that: jb_prepare_space.stdout_lines[1].split()[3] | int >= 16106127360
+        success_msg: "{{ jb_prepare_space.stdout_lines }}"
+        fail_msg: At least 15 GiB free on root is required, subject to the LTS upgrader's checks.
+
+    - name: Read normal LTS upgrade offer
+      ansible.builtin.command: do-release-upgrade -c
+      environment:
+        LC_ALL: C
+      changed_when: false
+      register: jb_prepare_offer
+
+    - name: Require normal 26.04.1 LTS offer
+      ansible.builtin.assert:
+        that: jb_prepare_offer.stdout is search('26\\.04\\.1 LTS')
+
+    - name: Refresh signed package indexes before applying
+      become: true
+      ansible.builtin.command: apt-get update --error-on=any  # noqa command-instead-of-module
+      changed_when: false
+      when: jb_maintenance_mode == 'apply'
+
+    - name: Read current APT origin information
+      ansible.builtin.command: apt-cache policy
+      changed_when: false
+      register: jb_prepare_sources
+
+    - name: Reject active proposed pockets
+      ansible.builtin.assert:
+        that: jb_prepare_sources.stdout is not search('noble-proposed|a=noble-proposed')
+
+    - name: Confirm reviewed versions available from their intended repositories
+      ansible.builtin.command: apt-cache madison {{ item }}
+      changed_when: false
+      register: jb_prepare_madison
+      loop: "{{ jb_prepare_packages }}"
+      failed_when: >-
+        jb_prepare_madison.rc != 0 or not (jb_prepare_madison.stdout is search(
+        '\\|\\s*' ~ ((jb_containerd_package if item == 'containerd.io' else jb_k8s_package_version) | regex_escape)
+        ~ '\\s*\\|[^\\n]*' ~ ('download\\.docker\\.com/linux/ubuntu noble/stable' if item == 'containerd.io'
+        else 'pkgs\\.k8s\\.io/core:/stable:/v1\\.36/deb')))
+
+    - name: Read installed package versions
+      ansible.builtin.command:
+        argv: [dpkg-query, -W, '-f=${Version}', "{{ item }}"]
+        expand_argument_vars: false
+      loop: "{{ jb_prepare_packages }}"
+      changed_when: false
+      register: jb_prepare_versions
+
+    - name: Read package holds
+      ansible.builtin.command: apt-mark showhold
+      register: jb_prepare_holds
+      changed_when: false
+
+    - name: Identify packages requiring alignment
+      ansible.builtin.set_fact:
+        jb_prepare_changed_pins: "{{ jb_prepare_changed_pins | default([]) + [item.item] }}"
+      loop: "{{ jb_prepare_versions.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when: item.stdout != (jb_containerd_package if item.item == 'containerd.io' else jb_k8s_package_version)
+
+    - name: Simulate exact package alignment  # noqa command-instead-of-module
+      ansible.builtin.command:
+        argv: "{{ ['apt-get', '-s', '--allow-change-held-packages', 'install'] + jb_prepare_pins }}"
+      register: jb_prepare_simulation
+      changed_when: false
+      failed_when: jb_prepare_simulation.rc != 0 or jb_prepare_simulation.stdout is search('(?m)^Remv ')
+
+    - name: Report exact package plan and current holds
+      ansible.builtin.debug:
+        msg:
+          installed: "{{ jb_prepare_versions.results | map(attribute='stdout') | list }}"
+          requested: "{{ jb_prepare_pins }}"
+          holds: "{{ jb_prepare_holds.stdout_lines }}"
+          simulation: "{{ jb_prepare_simulation.stdout_lines }}"
+
+    - name: Prepare the approved host
+      when: jb_maintenance_mode == 'apply'
+      block:
+        - name: Align exact package versions and reestablish holds even after failure
+          block:
+            - name: Unhold only packages requiring a version change
+              become: true
+              ansible.builtin.dpkg_selections:
+                name: "{{ item }}"
+                selection: install
+              loop: "{{ jb_prepare_changed_pins | default([]) | intersect(jb_prepare_holds.stdout_lines) }}"
+
+            - name: Install exact Kubernetes and containerd packages
+              become: true
+              ansible.builtin.apt:
+                name: "{{ jb_prepare_pins }}"
+                state: present
+                force_apt_get: true
+                fail_on_autoremove: true
+              register: jb_prepare_package_result
+          always:
+            - name: Hold Kubernetes and containerd packages
+              become: true
+              ansible.builtin.dpkg_selections:
+                name: "{{ item }}"
+                selection: hold
+              loop: "{{ jb_prepare_packages }}"
+
+        - name: Apply repository's containerd v4 configuration and preserve previous configuration
+          become: true
+          ansible.builtin.template:
+            src: etc-containerd-config.toml.j2
+            dest: /etc/containerd/config.toml
+            owner: root
+            group: root
+            mode: '0644'
+            backup: true
+            validate: /usr/bin/containerd --config %s config dump
+          register: jb_prepare_config
+
+        - name: Restart containerd after package or configuration changes
+          become: true
+          ansible.builtin.systemd_service:
+            name: containerd
+            state: restarted
+          when: jb_prepare_package_result is changed or jb_prepare_config is changed
+
+        - name: Simulate stable Noble updates after holding Kubernetes and containerd  # noqa command-instead-of-module
+          ansible.builtin.command: apt-get -s dist-upgrade
+          register: jb_prepare_stable_simulation
+          changed_when: false
+          failed_when: jb_prepare_stable_simulation.rc != 0 or jb_prepare_stable_simulation.stdout is search('(?m)^Remv ')
+
+        - name: Apply remaining stable Noble updates
+          become: true
+          ansible.builtin.apt:
+            upgrade: dist
+            force_apt_get: true
+            fail_on_autoremove: true
+          register: jb_prepare_stable_updates
+
+        - name: Check reboot requirement
+          ansible.builtin.stat:
+            path: /var/run/reboot-required
+          register: jb_prepare_reboot_required
+
+        - name: Reboot prepared host if necessary
+          become: true
+          ansible.builtin.reboot:
+            reboot_timeout: 1800
+          when: >-
+            jb_prepare_package_result is changed or jb_prepare_config is changed
+            or jb_prepare_stable_updates is changed or jb_prepare_reboot_required.stat.exists
+
+        - name: Read installed packages after preparation
+          ansible.builtin.command:
+            argv: [dpkg-query, -W, '-f=${Version}', "{{ item }}"]
+            expand_argument_vars: false
+          loop: "{{ jb_prepare_packages }}"
+          changed_when: false
+          register: jb_prepare_aligned
+          failed_when: >-
+            jb_prepare_aligned.rc != 0 or jb_prepare_aligned.stdout !=
+            (jb_containerd_package if item == 'containerd.io' else jb_k8s_package_version)
+
+        - name: Verify package holds after reboot
+          ansible.builtin.command: apt-mark showhold
+          register: jb_prepare_final_holds
+          changed_when: false
+          failed_when: jb_prepare_packages | difference(jb_prepare_final_holds.stdout_lines) | length != 0
+
+        - name: Read effective containerd configuration
+          become: true
+          ansible.builtin.command: containerd config dump
+          register: jb_prepare_runtime
+          changed_when: false
+          failed_when: >-
+            jb_prepare_runtime.rc != 0 or
+            not (jb_prepare_runtime.stdout is search('(?m)^version\\s*=\\s*4\\s*$')) or
+            not (jb_prepare_runtime.stdout is search('SystemdCgroup\\s*=\\s*true'))
+
+        - name: Gather service state after preparation
+          ansible.builtin.service_facts:
+
+        - name: Require containerd active after preparation
+          ansible.builtin.assert:
+            that: ansible_facts.services['containerd.service'].state == 'running'
+
+        - name: Check remaining stable update transaction  # noqa command-instead-of-module
+          ansible.builtin.command: apt-get -s dist-upgrade
+          register: jb_prepare_final_simulation
+          changed_when: false
+          failed_when: jb_prepare_final_simulation.rc != 0 or jb_prepare_final_simulation.stdout is search('(?m)^(Inst|Remv) ')
+
+        - name: Capture reviewed containerd configuration checksum
+          become: true
+          ansible.builtin.stat:
+            path: /etc/containerd/config.toml
+            checksum_algorithm: sha256
+          register: jb_prepare_final_config
+
+        - name: Report prepared versions, holds and checksum for the release apply command
+          ansible.builtin.debug:
+            msg:
+              jb_containerd_package: "{{ jb_containerd_package }}"
+              jb_containerd_config_sha256: "{{ jb_prepare_final_config.stat.checksum }}"
+              holds: "{{ jb_prepare_final_holds.stdout_lines }}"

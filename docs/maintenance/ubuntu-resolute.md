@@ -56,29 +56,26 @@ If firmware staging or reboot fails, preserve the failure output and stop. Inspe
 
 Read-only spare baseline on 20 December: Ubuntu 24.04.4, 6.8.0-1068-raspi, 22 GiB root and 317 MiB boot firmware available, standard 26.04.1 LTS offer, kubeadm/kubelet/kubectl 1.36.0-1.1 and containerd.io 2.2.3; no holds. Pi 4B Rev 1.2 EEPROM current and latest timestamp `1767975133` (2026-01-09), default channel, VL805 up to date. No EEPROM flash is needed at this baseline. The exact four-package simulation for Kubernetes 1.36.8 and containerd `2.4.2-4~ubuntu.24.04~noble` completed without removals. Existing containerd config dumps as version 3 with obsolete entries and systemd cgroups enabled; review the v4 conversion before OS apply. The Noble stable update simulation still lists pending updates. Refresh on host. Verify no `/etc/kubernetes/kubelet.conf`, control-plane manifests, cluster credentials or running CRI workloads. Do not join the spare. Confirm boot media backup or reimage acceptance.
 
-Before applying, reconcile signed sources. The Kubernetes minor source must remain `https://pkgs.k8s.io/core:/stable:/v1.36/deb/` (signing key `/etc/apt/keyrings/k8s.asc` in this repository), Docker `https://download.docker.com/linux/ubuntu noble stable` with its existing keyring `/etc/apt/keyrings/containerd.asc`, and Ubuntu Noble stable including updates/security. Inspect actual files, including DEB822 `.sources`, and remove any enabled `noble-proposed` entries/preferences from this maintenance path after review. Do not duplicate sources. Refresh indexes and inspect `apt-cache policy` before package work.
+Before applying, reconcile signed sources. The Kubernetes minor source must remain `https://pkgs.k8s.io/core:/stable:/v1.36/deb/`, Docker `https://download.docker.com/linux/ubuntu noble stable` with its existing keyring, and Ubuntu Noble stable including updates/security. Preserve the existing signing keys. Both architecture indexes offered 2.4.2-1 through 2.4.2-4 Noble builds at review. The spare uses the reviewed `2.4.2-4~ubuntu.24.04~noble` build. Its unjoined-host preparation is separate from joined-node maintenance; do not use the preparation playbook on a joined node.
 
-On spare only, align packages using the exact reviewed Noble containerd build from `apt-cache madison containerd.io`. Both Docker architecture indexes offered 2.4.2-1 through 2.4.2-4 Noble builds at review, and the target Resolute build `2.4.2-1~ubuntu.26.04~resolute`. For joined hosts preserve the already installed 2.4.2 Noble build and Kubernetes pins. If mismatched, stop and review before changing.
-
-```sh
-sudo apt-get update --error-on=any
-apt-cache policy kubeadm kubelet kubectl containerd.io
-apt-mark showhold
-sudo apt-get -s install kubeadm=1.36.8-1.1 kubelet=1.36.8-1.1 kubectl=1.36.8-1.1 \
-  "containerd.io=$jb_noble_containerd_version"
-```
-
-After verifying the simulated transaction and package origin, for the spare unhold only these packages if currently held, install the exact versions, and rehold them immediately. Stop if the install fails and inspect package state before continuing.
+The preparation workflow defaults to read-only inspection. It checks identity, firmware, space, the normal LTS offer, stable APT origin, exact package availability and simulated package alignment. Run from the reviewed Ansible checkout:
 
 ```sh
-sudo apt-mark unhold kubeadm kubelet kubectl containerd.io
-sudo apt-get install kubeadm=1.36.8-1.1 kubelet=1.36.8-1.1 kubectl=1.36.8-1.1 \
-  "containerd.io=$jb_noble_containerd_version"
-sudo apt-mark hold kubeadm kubelet kubectl containerd.io
-apt-mark showhold
+uv run ansible-playbook -i 192.168.88.209, playbooks/prepare-ubuntu-release.yaml \
+  --limit 192.168.88.209 -e jb_maintenance_host=192.168.88.209
 ```
 
-For joined hosts keep Kubernetes held throughout. Temporarily hold containerd for the OS transition after recording its previous hold state. The spare's pre-existing runtime configuration needs to match the reviewed systemd-cgroup settings before OS rehearsal. Review [the repository containerd v4 template](../../playbooks/templates/etc-containerd-config.toml.j2) and preserve existing host-specific runtime settings; manually reconcile on the spare before running the release playbook. Check `containerd config dump`, `sudo systemctl is-active containerd` and (on joined workers) kubelet, CNI and gVisor config/package and runtime class. Record `sudo sha256sum /etc/containerd/config.toml` and private backups of configs, package sources, holds and environment. Set `jb_config_sha256` to the checksum. Use `sudo apt-get -s dist-upgrade` to review pending stable OS fixes; complete approved updates and reboot prior to release upgrade, keeping Kubernetes/containerd held. Check space and `sudo do-release-upgrade -c` offers 26.04.1. On joined hosts perform updates while already drained.
+Review the simulated package change and recovery plan, then Joel records the exact source and operation approval in the linked handoff. Run after setting `jb_approval_url` to that approval record:
+
+```sh
+uv run ansible-playbook -i 192.168.88.209, playbooks/prepare-ubuntu-release.yaml \
+  --limit 192.168.88.209 -e jb_maintenance_host=192.168.88.209 \
+  -e jb_maintenance_mode=apply -e "jb_maintenance_approval=$jb_approval_url"
+```
+
+This installs the exact Kubernetes and containerd builds, holds all four packages, applies the existing repository containerd v4 template with a backup of the previous configuration, restarts containerd when necessary, simulates and applies remaining stable Noble updates without package removals, and reboots when required. It verifies the actual versions and holds, v4/systemd cgroup config, containerd service and absence of pending stable updates. Capture the reported `jb_containerd_config_sha256` and set `jb_config_sha256` to that value. Set `jb_noble_containerd_version=2.4.2-4~ubuntu.24.04~noble` for the next stage. On any failure, stop and inspect the result; package holds are reestablished even if alignment fails. Restore the saved containerd config or media under the reviewed recovery procedure if needed.
+
+For joined hosts preserve the already installed Kubernetes 1.36.8 pins and 2.4.2 Noble containerd build, and review the host-specific runtime configuration. If mismatched, stop and separately review alignment. Temporarily hold containerd for the OS transition after recording its previous hold state. Complete pending approved stable updates while drained. Do not import the unjoined preparation playbook into a worker rollout.
 
 ## Ubuntu release upgrade
 

@@ -46,6 +46,6 @@ off-host backup destination, preflight-only and approved apply commands.
 
 Use the [Ubuntu 26.04.1 LTS and EEPROM runbook](docs/maintenance/ubuntu-resolute.md)
 for the unjoined spare rehearsal, worker pilots and owner-led fleet sequence.
-The release and firmware playbooks default to inspection of one explicitly
+The unjoined-host preparation, release and firmware playbooks default to inspection of one explicitly
 selected host. Worker mutations require the reviewed owner approval and a
 completed normal drain; verify workload and storage recovery before uncordon.
