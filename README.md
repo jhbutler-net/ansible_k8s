@@ -41,3 +41,11 @@ Use the unified `playbooks/upgrade-kubernetes-patch.yaml` entrypoint. It runs
 all preflight checks and then the control-plane and serial worker stages under
 one prior operator approval, stopping on failure. See the runbook for policy,
 off-host backup destination, preflight-only and approved apply commands.
+
+## Ubuntu release and Raspberry Pi firmware maintenance
+
+Use the [Ubuntu 26.04.1 LTS and EEPROM runbook](docs/maintenance/ubuntu-resolute.md)
+for the unjoined spare rehearsal, worker pilots and owner-led fleet sequence.
+The release and firmware playbooks default to inspection of one explicitly
+selected host. Worker mutations require the reviewed owner approval and a
+completed normal drain; verify workload and storage recovery before uncordon.

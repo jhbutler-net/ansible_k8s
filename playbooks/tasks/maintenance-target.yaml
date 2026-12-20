@@ -1,0 +1,73 @@
+---
+- name: Require one explicitly selected maintenance target
+  ansible.builtin.assert:
+    that:
+      - ansible_play_hosts_all | length == 1
+      - jb_maintenance_host | default('') == inventory_hostname
+      - jb_maintenance_mode in ['inspect', 'apply', 'verify']
+      - not ansible_check_mode
+      - ansible_facts['distribution'] == 'Ubuntu'
+    fail_msg: Select exactly one host, its inventory name, and an explicit maintenance mode.
+
+- name: Detect existing Kubernetes membership
+  become: true
+  ansible.builtin.stat:
+    path: /etc/kubernetes/kubelet.conf
+  register: jb_membership
+
+- name: Refuse unclassified hosts and control-plane maintenance
+  ansible.builtin.assert:
+    that:
+      - >-
+        (inventory_hostname in groups.get('workers', []) and jb_membership.stat.exists
+        and ansible_facts['hostname'] == inventory_hostname)
+        or (inventory_hostname not in groups.get('masters', []) and inventory_hostname not in groups.get('workers', [])
+        and not jb_membership.stat.exists)
+    fail_msg: Use the cluster worker inventory or an unjoined host without kubelet credentials. Control-plane operations require a separate handoff.
+
+- name: Require recorded owner approval before applying
+  ansible.builtin.assert:
+    that:
+      - jb_maintenance_approval | default('') | length > 0
+    fail_msg: Record the approved revision, exact host, recovery path and availability decisions before applying.
+  when: jb_maintenance_mode == 'apply'
+
+- name: Confirm worker is cordoned and drained before applying
+  when:
+    - jb_maintenance_mode == 'apply'
+    - jb_membership.stat.exists
+  block:
+    - name: Read target node from the inventory control plane
+      become: true
+      delegate_to: k8s-master-amd
+      ansible.builtin.command: kubectl --kubeconfig=/etc/kubernetes/admin.conf get node {{ inventory_hostname }} -o json
+      changed_when: false
+      register: jb_node
+
+    - name: Read pods still assigned to the target
+      become: true
+      delegate_to: k8s-master-amd
+      ansible.builtin.command: >-
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf get pods -A
+        --field-selector spec.nodeName={{ inventory_hostname }} -o json
+      changed_when: false
+      register: jb_node_pods
+
+    - name: Verify cordon and drain result
+      ansible.builtin.assert:
+        that:
+          - (jb_node.stdout | from_json).spec.unschedulable | default(false)
+          - >-
+            ansible_host in ((jb_node.stdout | from_json).status.addresses
+            | selectattr('type', 'equalto', 'InternalIP') | map(attribute='address') | list)
+          - ansible_host in ansible_facts['all_ipv4_addresses']
+        fail_msg: Owner must complete normal eviction drain and review remaining pods.
+
+    - name: Verify each remaining active pod belongs to a DaemonSet
+      ansible.builtin.assert:
+        that: >-
+          item.metadata.ownerReferences | default([]) | selectattr('kind', 'equalto', 'DaemonSet') | list | length > 0
+        fail_msg: "Active non-DaemonSet pod still present: {{ item.metadata.namespace }}/{{ item.metadata.name }}"
+      loop: "{{ (jb_node_pods.stdout | from_json)['items'] | rejectattr('status.phase', 'in', ['Succeeded', 'Failed']) | list }}"
+      loop_control:
+        label: "{{ item.metadata.namespace }}/{{ item.metadata.name }}"

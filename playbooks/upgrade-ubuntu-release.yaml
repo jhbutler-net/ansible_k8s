@@ -1,105 +1,227 @@
-- name: Pre-upgrade apt dist-upgrade and reboot if required
-  ansible.builtin.import_playbook: apt-upgrade-rolling.yaml
-
-- name: Ubuntu LTS release upgrade (noble -> next)
+---
+- name: Upgrade one Ubuntu Noble host to Resolute LTS
   hosts: all
   serial: 1
+  any_errors_fatal: true
+  vars_files:
+    - vars/k8s.yaml
   vars:
-    jb_release_upgrade_target: noble
-    jb_release_upgrade_devel: false
-    jb_drain_host: k8s-master
+    jb_maintenance_mode: inspect
+    jb_release_packages: [kubeadm, kubelet, kubectl]
   tasks:
-    - name: Ensure update-manager-core is installed
-      become: true
-      become_user: root
-      ansible.builtin.apt:
-        name: update-manager-core
-        state: present
+    - name: Validate maintenance scope
+      ansible.builtin.import_tasks: tasks/maintenance-target.yaml
 
-    - name: Record current distribution release
-      ansible.builtin.set_fact:
-        jb_pre_upgrade_release: "{{ ansible_facts['distribution_release'] }}"
+    - name: Verify supported Ubuntu release and architecture
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['architecture'] in ['aarch64', 'x86_64']
+          - >-
+            ansible_facts['distribution_release'] == ('resolute' if jb_maintenance_mode == 'verify' else 'noble')
 
-    - name: Cordon node before release upgrade
+    - name: Inspect Pi firmware before upgrading
+      when: inventory_hostname in groups.get('pi-workers', []) or (not jb_membership.stat.exists and ansible_facts['architecture'] == 'aarch64')
+      block:
+        - name: Read Pi EEPROM status
+          ansible.builtin.include_tasks: tasks/pi-eeprom-status.yaml
+
+        - name: Require the minimum firmware for Resolute
+          ansible.builtin.assert:
+            that: jb_eeprom_current | int >= jb_eeprom_minimum | int
+          when: jb_maintenance_mode != 'inspect'
+
+    - name: Inspect target package versions
       ansible.builtin.command:
-        cmd: kubectl cordon {{ inventory_hostname }}
-      delegate_to: "{{ jb_drain_host }}"
-      changed_when: true
-      when:
-        - jb_pre_upgrade_release == jb_release_upgrade_target
-        - "'masters' not in group_names"
-
-    - name: Drain node before release upgrade
-      ansible.builtin.command:
-        cmd: >-
-          kubectl drain {{ inventory_hostname }}
-          --ignore-daemonsets
-          --delete-emptydir-data
-          --timeout=10m
-      delegate_to: "{{ jb_drain_host }}"
-      changed_when: true
-      when:
-        - jb_pre_upgrade_release == jb_release_upgrade_target
-        - "'masters' not in group_names"
-
-    - name: Run do-release-upgrade non-interactively
-      become: true
-      become_user: root
-      ansible.builtin.command:
-        cmd: >-
-          do-release-upgrade
-          -f DistUpgradeViewNonInteractive
-          {{ '-d' if jb_release_upgrade_devel else '' }}
-      register: jb_release_upgrade
-      async: 7200
-      poll: 60
-      changed_when: jb_release_upgrade.rc == 0
-      when: jb_pre_upgrade_release == jb_release_upgrade_target
-      notify:
-        - Reboot after release upgrade
-        - Re-gather facts after reboot
-
-    - name: Reset SSH connection after release upgrade
-      ansible.builtin.meta: reset_connection
-
-    - name: Flush handlers so reboot completes before post-upgrade tasks
-      ansible.builtin.meta: flush_handlers
-
-    - name: Wait for node to become Ready in the cluster
-      ansible.builtin.command:
-        cmd: >-
-          kubectl wait --for=condition=Ready
-          node/{{ inventory_hostname }}
-          --timeout=10m
-      delegate_to: "{{ jb_drain_host }}"
+        argv: [dpkg-query, -W, '-f=${Version}', "{{ item }}"]
+        expand_argument_vars: false
+      loop: "{{ jb_release_packages + ['containerd.io'] }}"
       changed_when: false
-      when:
-        - jb_release_upgrade is changed
-        - "'masters' not in group_names"
+      register: jb_release_versions
 
-    - name: Uncordon node after release upgrade
-      ansible.builtin.command:
-        cmd: kubectl uncordon {{ inventory_hostname }}
-      delegate_to: "{{ jb_drain_host }}"
-      changed_when: true
-      when:
-        - jb_release_upgrade is changed
-        - "'masters' not in group_names"
+    - name: Read held packages
+      ansible.builtin.command: apt-mark showhold
+      changed_when: false
+      register: jb_release_holds
 
-    - name: Show post-upgrade release
+    - name: Inspect Kubernetes and containerd package policy
+      ansible.builtin.command: apt-cache policy {{ item }}
+      loop: "{{ jb_release_packages + ['containerd.io'] }}"
+      changed_when: false
+      register: jb_release_policy
+
+    - name: Report release package baseline
       ansible.builtin.debug:
-        msg: >-
-          {{ inventory_hostname }} is now on
-          {{ ansible_facts['distribution'] }}
-          {{ ansible_facts['distribution_version'] }}
-          ({{ ansible_facts['distribution_release'] }})
+        msg:
+          versions: "{{ jb_release_versions.results | map(attribute='stdout') | list }}"
+          holds: "{{ jb_release_holds.stdout_lines }}"
+          policy: "{{ jb_release_policy.results | map(attribute='stdout_lines') | list }}"
 
-  handlers:
-    - name: Reboot after release upgrade
+    - name: Verify exact approved packages and Kubernetes holds
+      ansible.builtin.assert:
+        that:
+          - jb_release_versions.results[:3] | map(attribute='stdout') | unique | list == [jb_k8s_package_version]
+          - jb_release_packages | difference(jb_release_holds.stdout_lines) | length == 0
+          - jb_containerd_package | default('') | length > 0
+          - jb_release_versions.results[3].stdout == jb_containerd_package
+          - jb_containerd_package is match('^2\\.4\\.2-')
+        fail_msg: Align packages to Kubernetes 1.36.8 and the reviewed containerd 2.4.2 build first.
+      when: jb_maintenance_mode in ['apply', 'verify']
+
+    - name: Read containerd configuration checksum
       become: true
-      become_user: root
-      ansible.builtin.reboot:
-        reboot_timeout: 1800
+      ansible.builtin.stat:
+        path: /etc/containerd/config.toml
+        checksum_algorithm: sha256
+      register: jb_release_containerd_config
 
-    - name: Re-gather facts after reboot
-      ansible.builtin.setup:
+    - name: Report containerd configuration checksum
+      ansible.builtin.debug:
+        msg: "{{ jb_release_containerd_config.stat.checksum | default('missing') }}"
+
+    - name: Require reviewed containerd configuration
+      ansible.builtin.assert:
+        that:
+          - jb_release_containerd_config.stat.exists
+          - jb_release_containerd_config.stat.checksum == jb_containerd_config_sha256 | default('')
+      when: jb_maintenance_mode in ['apply', 'verify']
+
+    - name: Check release-upgrade readiness
+      when: jb_maintenance_mode != 'verify'
+      block:
+        - name: Read root and runtime space
+          ansible.builtin.command: df -B1 / /var /boot
+          changed_when: false
+          register: jb_release_space
+
+        - name: Report available space
+          ansible.builtin.debug:
+            var: jb_release_space.stdout_lines
+
+        - name: Inspect APT dependency health  # noqa command-instead-of-module
+          become: true
+          ansible.builtin.command: apt-get check
+          changed_when: false
+
+        - name: Simulate current stable update  # noqa command-instead-of-module
+          ansible.builtin.command: apt-get -s dist-upgrade
+          changed_when: false
+          register: jb_release_simulation
+
+        - name: Check normal LTS release availability
+          ansible.builtin.command: do-release-upgrade -c
+          environment:
+            LC_ALL: C
+          changed_when: false
+          register: jb_release_offer
+
+        - name: Report current upgrade offer and package simulation
+          ansible.builtin.debug:
+            msg:
+              offer: "{{ jb_release_offer.stdout_lines }}"
+              apt: "{{ jb_release_simulation.stdout_lines }}"
+
+    - name: Apply approved Ubuntu LTS upgrade
+      when: jb_maintenance_mode == 'apply'
+      block:
+        - name: Require stable package baseline and exact release offer
+          ansible.builtin.assert:
+            that:
+              - jb_release_offer.stdout is search('26\\.04\\.1 LTS')
+              - jb_release_simulation.stdout is not search('(?m)^(Inst|Remv) ')
+              - "'containerd.io' in jb_release_holds.stdout_lines"
+              - jb_release_space.stdout_lines[1].split()[3] | int >= 16106127360
+            fail_msg: Refresh stable sources, align and hold packages, complete pending updates and confirm 15 GiB root space before retry.
+
+        - name: Read active APT suites and origins
+          ansible.builtin.command: apt-cache policy
+          register: jb_release_sources
+          changed_when: false
+
+        - name: Reject active proposed pocket
+          ansible.builtin.assert:
+            that: jb_release_sources.stdout is not search('noble-proposed|a=noble-proposed')
+
+        - name: Invoke the normal LTS upgrader
+          become: true
+          ansible.builtin.command: do-release-upgrade -f DistUpgradeViewNonInteractive
+          environment:
+            LC_ALL: C
+            DEBIAN_FRONTEND: noninteractive
+          async: 14400
+          poll: 60
+          register: jb_release_upgrade
+          changed_when: jb_release_upgrade.rc == 0
+
+        - name: Reboot into the upgraded operating system
+          become: true
+          ansible.builtin.reboot:
+            reboot_timeout: 1800
+
+        - name: Collect updated operating system facts
+          ansible.builtin.setup:
+
+        - name: Require Resolute and Linux 7 or newer after reboot
+          ansible.builtin.assert:
+            that:
+              - ansible_facts['distribution_release'] == 'resolute'
+              - ansible_facts['kernel'] is version('7.0', '>=')
+
+        - name: Report mandatory post-upgrade package reconciliation
+          ansible.builtin.debug:
+            msg: >-
+              Restore reviewed signed APT sources, align the Resolute containerd build and verify holds.
+              Run verify mode before owner workload acceptance and uncordon.
+
+    - name: Verify aligned release and host runtime
+      when: jb_maintenance_mode == 'verify'
+      block:
+        - name: Verify kernel and containerd package suite
+          ansible.builtin.assert:
+            that:
+              - ansible_facts['kernel'] is version('7.0', '>=')
+              - jb_containerd_package is search('ubuntu\\.26\\.04.*resolute')
+
+        - name: Verify reviewed target packages exist in restored repositories
+          ansible.builtin.command: apt-cache madison {{ item }}
+          changed_when: false
+          register: jb_release_madison
+          loop: "{{ jb_release_packages + ['containerd.io'] }}"
+          failed_when: >-
+            jb_release_madison.rc != 0 or
+            not (jb_release_madison.stdout is search('\\|\\s*' ~
+            ((jb_containerd_package if item == 'containerd.io' else jb_k8s_package_version) | regex_escape) ~ '\\s*\\|'))
+
+        - name: Check runtime service state
+          ansible.builtin.service_facts:
+
+        - name: Require containerd and joined kubelet running
+          ansible.builtin.assert:
+            that:
+              - ansible_facts.services['containerd.service'].state == 'running'
+              - not jb_membership.stat.exists or ansible_facts.services['kubelet.service'].state == 'running'
+
+        - name: Inspect effective containerd configuration
+          become: true
+          ansible.builtin.command: containerd config dump
+          changed_when: false
+          register: jb_release_runtime
+
+        - name: Require systemd cgroups
+          ansible.builtin.assert:
+            that: jb_release_runtime.stdout is search('SystemdCgroup\\s*=\\s*true')
+
+        - name: Read joined node status without uncordoning
+          become: true
+          delegate_to: k8s-master-amd
+          ansible.builtin.command: kubectl --kubeconfig=/etc/kubernetes/admin.conf get node {{ inventory_hostname }} -o json
+          changed_when: false
+          register: jb_release_node
+          when: jb_membership.stat.exists
+
+        - name: Require joined node Ready on the pinned Kubernetes patch
+          ansible.builtin.assert:
+            that:
+              - (jb_release_node.stdout | from_json).status.nodeInfo.kubeletVersion == ('v' ~ jb_k8s_package_version.split('-')[0])
+              - (jb_release_node.stdout | from_json).status.conditions | selectattr('type', 'equalto', 'Ready') | map(attribute='status') | list == ['True']
+              - (jb_release_node.stdout | from_json).spec.unschedulable | default(false)
+          when: jb_membership.stat.exists
