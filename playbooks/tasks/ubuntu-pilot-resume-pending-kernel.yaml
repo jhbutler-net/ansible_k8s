@@ -1,0 +1,97 @@
+---
+- name: Require the exact launched release job from the original saved report
+  ansible.builtin.assert:
+    that: jb_pilot_async_job_id | default('') is match('^j[0-9]+[.][0-9]+$')
+    fail_msg: Supply the original release async job ID from the saved pilot inputs rather than launching another upgrade.
+
+- name: Record the original job and attach to it with fresh SSH polling
+  ansible.builtin.set_fact:
+    jb_release_job_id: '{{ jb_pilot_async_job_id }}'
+    jb_release_detached: false
+
+- name: Observe the existing release job without starting another upgrader
+  ansible.builtin.include_tasks: ubuntu-release-poll-job.yaml
+
+- name: Verify and activate the pending kernel only after a successful release result
+  when: not jb_release_detached | bool
+  block:
+    - name: Refresh the actual operating system facts once the existing job finishes
+      ansible.builtin.setup:
+
+    - name: Require that the existing job completed the Resolute release transition
+      ansible.builtin.assert:
+        that: ansible_facts.distribution_release == 'resolute'
+
+    - name: Verify package configuration is complete before rebooting
+      ansible.builtin.command: dpkg --audit
+      changed_when: false
+      register: jb_pilot_preboot_audit
+      failed_when: jb_pilot_preboot_audit.rc != 0 or jb_pilot_preboot_audit.stdout | trim | length > 0
+
+    - name: Require the package manager lock files are unused
+      become: true
+      ansible.builtin.command: fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock
+      changed_when: false
+      register: jb_pilot_preboot_locks
+      failed_when: >-
+        jb_pilot_preboot_locks.rc != 1 or jb_pilot_preboot_locks.stdout | trim | length > 0 or jb_pilot_preboot_locks.stderr | trim | length > 0
+
+    - name: Verify an installed Linux 7 kernel is available before reboot
+      ansible.builtin.command:
+        argv: [dpkg-query, -W, '-f=${db:Status-Abbrev} ${Package} ${Version}\n', 'linux-image-7.*']
+        expand_argument_vars: false
+      changed_when: false
+      register: jb_pilot_preboot_kernel
+      failed_when: jb_pilot_preboot_kernel.rc != 0 or jb_pilot_preboot_kernel.stdout is not search('(?m)^ii\\s+linux-image-7\\.')
+
+    - name: Verify held Kubernetes, gVisor and reviewed containerd packages before reboot
+      ansible.builtin.command:
+        argv: [dpkg-query, -W, '-f=${Version}', '{{ item }}']
+        expand_argument_vars: false
+      loop: [kubeadm, kubelet, kubectl, containerd.io, runsc]
+      changed_when: false
+      register: jb_pilot_preboot_versions
+      failed_when: >-
+        jb_pilot_preboot_versions.rc != 0 or
+        (jb_pilot_preboot_versions.stdout not in [jb_worker_noble_containerd, jb_pilot_resolute_containerd_package] if item == 'containerd.io' else
+         jb_pilot_preboot_versions.stdout != (jb_worker_gvisor_package if item == 'runsc' else jb_k8s_package_version))
+
+    - name: Verify the reviewed package holds survived the completed release job
+      ansible.builtin.command: apt-mark showhold
+      changed_when: false
+      register: jb_pilot_preboot_holds
+      failed_when: "['kubeadm', 'kubelet', 'kubectl', 'containerd.io', 'runsc'] | difference(jb_pilot_preboot_holds.stdout_lines) | length > 0"
+
+    - name: Verify the preserved reviewed containerd configuration
+      become: true
+      ansible.builtin.stat:
+        path: /etc/containerd/config.toml
+        checksum_algorithm: sha256
+      register: jb_pilot_preboot_config
+      failed_when: jb_pilot_preboot_config.stat.checksum | default('') != jb_containerd_config_sha256
+
+    - name: Report successful release job and pre-boot evidence
+      ansible.builtin.debug:
+        msg:
+          release_job_id: '{{ jb_pilot_async_job_id }}'
+          release_job_rc: '{{ jb_release_job_result.rc }}'
+          installed_kernel: '{{ jb_pilot_preboot_kernel.stdout_lines }}'
+          held_packages: '{{ jb_pilot_preboot_holds.stdout_lines }}'
+          configuration_sha256: '{{ jb_pilot_preboot_config.stat.checksum }}'
+
+    - name: Save the pre-reboot recovery checkpoint
+      ansible.builtin.include_tasks: ubuntu-cleanup-report-write.yaml
+      vars:
+        jb_cleanup_report_phase: pilot-resume-preboot-verified
+        jb_cleanup_report_status: running
+
+    - name: Activate the already-installed new kernel using the existing release boot workflow
+      ansible.builtin.include_tasks: ubuntu-release-boot-activation.yaml
+      vars:
+        ansible_python_interpreter: /usr/bin/python3
+
+    - name: Save the resumed boot and kernel verification checkpoint
+      ansible.builtin.include_tasks: ubuntu-cleanup-report-write.yaml
+      vars:
+        jb_cleanup_report_phase: pilot-resolute-booted
+        jb_cleanup_report_status: running

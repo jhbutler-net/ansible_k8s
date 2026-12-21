@@ -1,0 +1,64 @@
+---
+- name: Confirm Raspberry Pi has newly staged boot assets
+  become: true
+  ansible.builtin.command: piboot-try --test
+  changed_when: false
+  when: inventory_hostname in groups.get('pi-workers', []) or
+    (not jb_membership.stat.exists and ansible_facts['architecture'] == 'aarch64')
+  register: jb_release_pi_boot
+
+- name: Read the current and pending Raspberry Pi asset state before activating tryboot
+  become: true
+  ansible.builtin.command: cat {{ item }}
+  loop: [/boot/firmware/current/state, /boot/firmware/new/state]
+  register: jb_release_pi_preboot_states
+  changed_when: false
+  when: jb_release_pi_boot is not skipped
+
+- name: Require known-good previous assets and untested newly staged assets
+  ansible.builtin.assert:
+    that:
+      - jb_release_pi_preboot_states.results[0].stdout | trim == 'good'
+      - jb_release_pi_preboot_states.results[1].stdout | trim == 'unknown'
+    fail_msg: Review the current and new Pi boot state before attempting a recovery boot.
+  when: jb_release_pi_boot is not skipped
+
+- name: Reboot into the upgraded operating system
+  become: true
+  ansible.builtin.reboot:
+    reboot_timeout: 1800
+    reboot_command: "{{ 'piboot-try --reboot' if jb_release_pi_boot is not skipped else omit }}"
+
+- name: Collect updated operating system facts
+  ansible.builtin.setup:
+
+- name: Read the actual running kernel after reboot
+  ansible.builtin.command: uname -r
+  changed_when: false
+  register: jb_release_running_kernel
+
+- name: Require Resolute and Linux 7 or newer after reboot
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['distribution_release'] == 'resolute'
+      - jb_release_running_kernel.stdout is version('7.0', '>=')
+
+- name: Wait for the new Pi boot assets to be promoted
+  become: true
+  ansible.builtin.stat:
+    path: /boot/firmware/new/state
+  register: jb_release_pi_new_state
+  retries: 12
+  delay: 5
+  until: not jb_release_pi_new_state.stat.exists
+  when: jb_release_pi_boot is not skipped
+
+- name: Read validated Pi boot asset marker
+  become: true
+  ansible.builtin.command: cat /boot/firmware/current/state
+  changed_when: false
+  register: jb_release_pi_state
+  retries: 12
+  delay: 5
+  until: jb_release_pi_state.rc == 0 and jb_release_pi_state.stdout == 'good'
+  when: jb_release_pi_boot is not skipped

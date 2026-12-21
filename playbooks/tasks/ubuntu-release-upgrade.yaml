@@ -174,6 +174,15 @@
           jb_release_pin_existing.stat.checksum == (jb_release_pin_content | hash('sha256')))
         fail_msg: Existing release preferences differ from reviewed pins; inspect that file before retrying.
 
+    - name: Select resumable release handling for the joined-pilot workflow
+      ansible.builtin.set_fact:
+        jb_release_resumable: '{{ jb_membership.stat.exists and jb_cleanup_report_file is defined }}'
+
+    - name: Require a persistent joined-pilot report when deliberately detaching
+      ansible.builtin.assert:
+        that: not jb_release_detach_after_launch | default(false) | bool or jb_release_resumable | bool
+        fail_msg: Deliberate detach requires the joined-pilot workflow and saved resume inputs.
+
     - name: Use the approved held versions as APT candidates during the LTS upgrade
       block:
         - name: Install temporary preferences for the reviewed held packages
@@ -199,7 +208,7 @@
               - (jb_release_real_candidates.stdout | from_json).current.candidates == jb_release_pin_versions
             fail_msg: "Actual APT candidates do not match the approved release package policy: {{ jb_release_real_candidates.stdout }}"
 
-        - name: Invoke the normal LTS upgrader
+        - name: Invoke the normal LTS upgrader for the standalone workflow
           become: true
           ansible.builtin.command: do-release-upgrade -f DistUpgradeViewNonInteractive
           environment:
@@ -209,66 +218,66 @@
           poll: 60
           register: jb_release_upgrade
           changed_when: jb_release_upgrade.rc == 0
+          when: not jb_release_resumable | bool
+
+        - name: Mark that a resumable release job launch has been attempted
+          ansible.builtin.set_fact:
+            jb_release_launch_attempted: true
+          when: jb_release_resumable | bool
+
+        - name: Launch the independent joined release job exactly once
+          become: true
+          ansible.builtin.command: do-release-upgrade -f DistUpgradeViewNonInteractive
+          environment:
+            LC_ALL: C
+            DEBIAN_FRONTEND: noninteractive
+          async: 14400
+          poll: 0
+          register: jb_release_launch
+          when: jb_release_resumable | bool
+
+        - name: Record the remote job ID before any subsequent polling or intentional disconnect
+          ansible.builtin.set_fact:
+            jb_release_job_id: '{{ jb_release_launch.ansible_job_id }}'
+            jb_release_detached: '{{ jb_release_detach_after_launch | default(false) | bool }}'
+          when: jb_release_resumable | bool
+
+        - name: Persist the launched release job ID and replayable pilot inputs
+          ansible.builtin.include_tasks: ubuntu-cleanup-report-write.yaml
+          vars:
+            jb_cleanup_report_phase: pilot-release-launched
+            jb_cleanup_report_status: '{{ "detached" if jb_release_detached | bool else "running" }}'
+          when: jb_release_resumable | bool
+
+        - name: Monitor the independently launched job unless the owner requested a deliberate detach
+          ansible.builtin.include_tasks: ubuntu-release-poll-job.yaml
+          when:
+            - jb_release_resumable | bool
+            - not jb_release_detached | bool
       always:
         - name: Remove temporary release preferences and preserve package holds
           become: true
+          vars:
+            ansible_python_interpreter: /usr/bin/python3
           ansible.builtin.file:
             path: "{{ jb_release_pin_file }}"
             state: absent
+          when: >-
+            not jb_release_resumable | bool or
+            not jb_release_launch_attempted | default(false) | bool or jb_release_job_finished | default(false) | bool
 
-    - name: Confirm Raspberry Pi has newly staged boot assets
-      become: true
-      ansible.builtin.command: piboot-try --test
-      changed_when: false
-      when: inventory_hostname in groups.get('pi-workers', []) or
-        (not jb_membership.stat.exists and ansible_facts['architecture'] == 'aarch64')
-      register: jb_release_pi_boot
-
-    - name: Reboot into the upgraded operating system
-      become: true
-      ansible.builtin.reboot:
-        reboot_timeout: 1800
-        reboot_command: "{{ 'piboot-try --reboot' if jb_release_pi_boot is not skipped else omit }}"
-
-    - name: Collect updated operating system facts
-      ansible.builtin.setup:
-
-    - name: Read the actual running kernel after reboot
-      ansible.builtin.command: uname -r
-      changed_when: false
-      register: jb_release_running_kernel
-
-    - name: Require Resolute and Linux 7 or newer after reboot
-      ansible.builtin.assert:
-        that:
-          - ansible_facts['distribution_release'] == 'resolute'
-          - jb_release_running_kernel.stdout is version('7.0', '>=')
-
-    - name: Wait for the new Pi boot assets to be promoted
-      become: true
-      ansible.builtin.stat:
-        path: /boot/firmware/new/state
-      register: jb_release_pi_new_state
-      retries: 12
-      delay: 5
-      until: not jb_release_pi_new_state.stat.exists
-      when: jb_release_pi_boot is not skipped
-
-    - name: Read validated Pi boot asset marker
-      become: true
-      ansible.builtin.command: cat /boot/firmware/current/state
-      changed_when: false
-      register: jb_release_pi_state
-      retries: 12
-      delay: 5
-      until: jb_release_pi_state.rc == 0 and jb_release_pi_state.stdout == 'good'
-      when: jb_release_pi_boot is not skipped
+    - name: Activate and verify the new Ubuntu kernel
+      ansible.builtin.include_tasks: ubuntu-release-boot-activation.yaml
+      vars:
+        ansible_python_interpreter: /usr/bin/python3
+      when: not jb_release_detached | default(false) | bool
 
     - name: Report mandatory post-upgrade package reconciliation
       ansible.builtin.debug:
         msg: >-
           Restore reviewed signed APT sources, align the Resolute containerd build and verify holds.
           Run verify mode before owner workload acceptance and uncordon.
+      when: not jb_release_detached | default(false) | bool
 
 - name: Verify aligned release and host runtime
   when: jb_maintenance_mode == 'verify'
