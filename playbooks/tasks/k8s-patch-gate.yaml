@@ -6,6 +6,8 @@
   delegate_to: "{{ jb_drain_host }}"
   block:
     - name: Run {{ jb_k8s_gate_phase ~ " / " ~ jb_k8s_gate_category }}
+      vars:
+        ansible_ssh_retries: 3
       ansible.builtin.script:
         cmd: >-
           {{ (playbook_dir ~ '/../scripts/kubernetes-patch-gate.py') | quote }}
@@ -16,6 +18,17 @@
         executable: /usr/bin/python3
       register: jb_k8s_check_result
       changed_when: false
+      ignore_unreachable: true
+
+    - name: Report and stop on a delegated gate connection failure
+      delegate_to: localhost
+      become: false
+      ansible.builtin.fail:
+        msg: >-
+          {{ jb_k8s_gate_phase }} / {{ jb_k8s_gate_category }} could not reach {{ jb_drain_host }}.
+          {{ jb_k8s_check_result.msg | default('SSH connection failed') }}
+          Reauthorize the SSH agent or restore connectivity before retrying this stage.
+      when: jb_k8s_check_result.unreachable | default(false) | bool
 
     - name: Report {{ jb_k8s_gate_phase ~ " / " ~ jb_k8s_gate_category }}
       ansible.builtin.debug:
