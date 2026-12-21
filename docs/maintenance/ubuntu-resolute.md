@@ -6,7 +6,7 @@ Issues [#387](https://github.com/jhbutler-net/BareMetalK8s/issues/387) and [#389
 
 The Raspberry Pi EEPROM workflow is independent of the operating-system upgrade. `cluster.yaml` remains the joined inventory. Pi workers 1–5 are candidates; `pi-masters` is currently empty. The spare 192.168.88.209 is unjoined and uses a one-host inline inventory. The guard rejects a joined host lacking worker membership and excludes the single control plane. Inspect additional standalone Pi hosts individually using their actual address and model. Pi 4/400/CM4 and Pi 5/500/CM5 have EEPROMs. Earlier models require their own boot-firmware procedure.
 
-Rehearse on the spare first. Once the spare succeeds, #385 is accepted and the ESO/KSM review is accepted or explicitly deferred, choose an ARM64 joined pilot (worker2 subject to placement) and an AMD64 pilot (every AMD64 worker has an OSD). Re-evaluate placement before each stage. After both pilots are accepted, perform the remaining workers individually, then the control plane in a separately reviewed outage. No concurrent node, firmware, Ceph or other disruptive maintenance.
+Rehearse on the spare first. Once the spare succeeds, #385 is accepted and the ESO/KSM review is accepted or explicitly deferred, resolve the root-capacity and stable-source blockers below, then choose an ARM64 joined pilot (worker4 is a low-disruption candidate subject to #385 and fresh recovery evidence) and an AMD64 pilot (every AMD64 worker has an OSD). Re-evaluate placement before each stage. After both pilots are accepted, perform the remaining workers individually, then the control plane in a separately reviewed outage. No concurrent node, firmware, Ceph or other disruptive maintenance.
 
 ## Owner prerequisites for every operation
 
@@ -27,6 +27,76 @@ kubectl drain k8s-worker2 --ignore-daemonsets --timeout=30m
 ```
 
 Add `--delete-emptydir-data` only if loss has been accepted for all affected workloads. If drain fails, stop and resolve the cause with the owning workload (including database availability policy). Review normal service/data recovery before retry or uncordon.
+
+## Joined-node preflight cleanup and stable-source blockers
+
+The joined-node audits are read-only and report package versions and holds, candidates, active source definitions, firmware, runtime configuration, services, disk and boot capacity, and the normal LTS offer. Use the two Ansible entrypoints with `cluster.yaml`:
+
+```sh
+uv run ansible-playbook -i cluster.yaml playbooks/inspect-ubuntu-rollout.yaml --limit masters:workers
+uv run ansible-playbook -i cluster.yaml playbooks/inspect-ubuntu-rollout-capacity.yaml --limit workers
+```
+
+The 20–21 December audit found that both worker1 (5.86 GiB free) and worker2 (9.62 GiB free) are below the 15 GiB root preflight floor, and all nine joined hosts use the repository-owned Noble proposed policy. Track these through [#409](https://github.com/jhbutler-net/BareMetalK8s/issues/409), [#410](https://github.com/jhbutler-net/BareMetalK8s/issues/410), and [#411](https://github.com/jhbutler-net/BareMetalK8s/issues/411). The root and containerd directories share the same filesystem on both workers. Cleanup may be insufficient; the final measured free space determines whether storage expansion remains necessary.
+
+The cleanup playbook defaults to inspection and reports root and runtime filesystem bytes, the deficit, APT download cache, archived journal usage, exact rotated file candidates, eligible bytes and open handles, and, when the root target is at risk, runtime object counts, existing kubelet checksum, recovery copy status and temporary GC thresholds. Use the checked-in worker-specific scope files:
+
+```sh
+uv run ansible-playbook -i cluster.yaml playbooks/cleanup-ubuntu-worker.yaml \
+  --limit k8s-worker1 -e @playbooks/vars/ubuntu-cleanup-worker1.yaml
+uv run ansible-playbook -i cluster.yaml playbooks/cleanup-ubuntu-worker.yaml \
+  --limit k8s-worker2 -e @playbooks/vars/ubuntu-cleanup-worker2.yaml
+```
+
+Joel approved downloadable APT archive cleanup, archived journals and conventional rotated file logs older than seven days, and unused runtime objects. Online cleanup is idempotent and does not require a drain. It rechecks the age, regular-file type and open handles immediately before removing any candidate archive. It preserves active/open logs, current and fallback kernels, kubelet-managed pod logs, running containers, referenced and pinned images, and persistent data. The journals are rotated before vacuuming archived records. Review the exact source and record the operation approval in the corresponding issue, then run each worker individually (stop on an unexpected failure):
+
+```sh
+uv run ansible-playbook -i cluster.yaml playbooks/cleanup-ubuntu-worker.yaml \
+  --limit k8s-worker1 -e @playbooks/vars/ubuntu-cleanup-worker1.yaml \
+  -e jb_cleanup_mode=apply -e jb_maintenance_approval=https://github.com/jhbutler-net/BareMetalK8s/issues/409
+uv run ansible-playbook -i cluster.yaml playbooks/cleanup-ubuntu-worker.yaml \
+  --limit k8s-worker2 -e @playbooks/vars/ubuntu-cleanup-worker2.yaml \
+  -e jb_cleanup_mode=apply -e jb_maintenance_approval=https://github.com/jhbutler-net/BareMetalK8s/issues/410
+```
+
+If online cleanup meets the free-space threshold, the playbook completes without workload interruption. If it falls short, the output gives the actual reclaimed and remaining bytes. The playbook stops unless Joel also supplied the reviewed runtime-maintenance approval. Do not advance to a release upgrade until both capacity blockers and the stable-source blocker are verified.
+
+For the additional native GC stage, Joel accepted planned interruption of MariaDB, cert-manager cainjector and webhook on worker1, and Velero on worker2 only with the idle backup/restore gate. The worker2 approval permits the disposable `plugins` and `scratch` emptyDirs; persistent data and PVC bindings must be preserved. The scope files set these specific decisions and existing Ceph warnings. A newly placed singleton, unreviewed temporary volume, PDB, active backup/restore or unhealthy service remains a blocker. The scope references the restore candidate `k8s-patch-restore-4a58baa4cc` from #385; the live gate requires a completed, error-free record and a fresh successful backup. If a different verified restore is accepted, set `jb_cleanup_verified_restore` to that exact record. The designated session must complete #385 acceptance, including the removal of its temporary disk-warning exception, before the disruptive cleanup. Record fresh recovery, context, downtime and exact source approval in the corresponding issue, then include `jb_cleanup_gc_approval` for each selected worker. For example, after the respective approval is recorded:
+
+```sh
+uv run ansible-playbook -i cluster.yaml playbooks/cleanup-ubuntu-worker.yaml \
+  --limit k8s-worker1 -e @playbooks/vars/ubuntu-cleanup-worker1.yaml \
+  -e jb_cleanup_mode=apply -e jb_maintenance_approval=https://github.com/jhbutler-net/BareMetalK8s/issues/409 \
+  -e jb_cleanup_gc_approval=https://github.com/jhbutler-net/BareMetalK8s/issues/409
+uv run ansible-playbook -i cluster.yaml playbooks/cleanup-ubuntu-worker.yaml \
+  --limit k8s-worker2 -e @playbooks/vars/ubuntu-cleanup-worker2.yaml \
+  -e jb_cleanup_mode=apply -e jb_maintenance_approval=https://github.com/jhbutler-net/BareMetalK8s/issues/410 \
+  -e jb_cleanup_gc_approval=https://github.com/jhbutler-net/BareMetalK8s/issues/410
+```
+
+Run from Joel's verified Kubernetes admin context, with `jb_cleanup_controller_context` available as an explicit override. The playbook verifies the target identity and eviction permission, records a PVC/workload baseline, checks cluster health and capacity, rehearses the normal eviction and checks the latest Velero state before draining. It uses kubelet-native garbage collection to reclaim unused runtime objects, with a bounded wait and an on-host recovery copy of the original kubelet configuration. It verifies the restored SHA-256 and kubelet recovery before returning the worker to scheduling. It then checks controller and PVC recovery, Cilium/Gateway/BGP and Ceph health, an RBD provision/write/read/remount/snapshot test, and workload-specific recovery. Worker1 also performs an authenticated MariaDB application-database query via its existing service before and after disruption. See the [Kubernetes garbage-collection guidance](https://kubernetes.io/docs/concepts/architecture/garbage-collection/).
+
+The output includes measured free bytes before and after, actual log removals, journal vacuum results, native GC image and exited-container counts, kubelet log evidence and the original/restored checksum. If it runs out of eligible data, it restores the kubelet policy and verifies recovered workloads, then fails the capacity gate. If disruption fails unexpectedly, the playbook preserves the node cordon and reports the failed task and baseline path. If the connection is interrupted before restoration, the original file remains at `/var/lib/kubelet/config.yaml.tinydev-ubuntu-gc-original`. With the node still cordoned/drained and Joel's separate recovery approval recorded, the recovery playbook verifies and restores the exact original checksum reported in the cleanup plan, restarts kubelet and verifies Ready. Use the actual affected worker, original checksum and recovery approval:
+
+```sh
+uv run ansible-playbook -i cluster.yaml playbooks/recover-ubuntu-cleanup-runtime.yaml \
+  --limit k8s-worker1 -e jb_maintenance_host=k8s-worker1 \
+  -e 'jb_gc_expected_checksum=REPLACE_WITH_REPORTED_SHA256' \
+  -e 'jb_maintenance_approval=REPLACE_WITH_RECORDED_RECOVERY_APPROVAL_URL'
+```
+
+Retain the cordon pending reviewed cluster, service and storage recovery. A missing recovery marker, interrupted connection or unexpected checksum is triaged against the captured evidence and off-host recovery path.
+
+The stable-source playbook inspects the two exact files written by the repository's Noble proposed workflow and their current APT origins. It accepts only matching contents, makes private checksum-verified backups and disables just those copies, refreshes signed APT indexes without installing packages, then requires no active Noble proposed origin. The owner approves the exact nine-host scope under #411; application is serial and stops at the first failed host.
+
+```sh
+uv run ansible-playbook -i cluster.yaml playbooks/reconcile-ubuntu-stable-sources.yaml --limit masters:workers
+uv run ansible-playbook -i cluster.yaml playbooks/reconcile-ubuntu-stable-sources.yaml \
+  --limit masters:workers -e @playbooks/vars/ubuntu-stable-rollout.yaml \
+  -e jb_stable_mode=apply -e jb_maintenance_approval=https://github.com/jhbutler-net/BareMetalK8s/issues/411
+```
+
+Review each successful origin/backup report and rerun the joined-host inspection. The new `prepare-ubuntu-worker.yaml` reuses the default cleanup and stable-source tasks before applying approved Noble updates to an already drained worker and temporarily holding its existing reviewed Kubernetes, containerd and gVisor packages. The joined release-upgrade and post-release runtime/source reconciliation, including gVisor and the pilot orchestration/recovery gates, still require separate source review before applying that preparation stage to joined workers.
 
 ## EEPROM rehearsal and worker stages
 

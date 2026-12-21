@@ -1,0 +1,31 @@
+---
+- name: Recover the original kubelet configuration after interrupted worker cleanup
+  hosts: workers
+  serial: 1
+  any_errors_fatal: true
+  vars:
+    jb_maintenance_mode: apply
+  tasks:
+    - name: Require one explicitly selected, owner-approved drained worker
+      ansible.builtin.import_tasks: tasks/maintenance-target.yaml
+
+    - name: Require the original checksum from the cleanup plan and recovery approval
+      ansible.builtin.assert:
+        that:
+          - jb_gc_expected_checksum | default('') is match('^[0-9a-f]{64}$')
+          - jb_maintenance_mode == 'apply'
+
+    - name: Restore the saved original policy without performing further image cleanup
+      ansible.builtin.import_tasks: tasks/ubuntu-cleanup-runtime-restore.yaml
+
+    - name: Verify the worker is Ready while remaining cordoned
+      become: true
+      delegate_to: k8s-master-amd
+      ansible.builtin.command: >-
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf wait
+        --for=condition=Ready node/{{ inventory_hostname }} --timeout=10m
+      changed_when: false
+
+    - name: Report recovery status
+      ansible.builtin.debug:
+        msg: '{{ inventory_hostname }} is Ready with its original kubelet configuration. Keep it cordoned pending reviewed workload and storage recovery.'

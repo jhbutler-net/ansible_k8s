@@ -1,0 +1,109 @@
+---
+- name: Inspect exact repository-owned Noble proposed source and preference files
+  become: true
+  ansible.builtin.stat:
+    path: '{{ item.path }}'
+    follow: false
+    checksum_algorithm: sha256
+  loop: '{{ jb_ubuntu_proposed_files }}'
+  register: jb_stable_proposed_stat
+
+- name: Read present reviewed repository-owned proposed files
+  become: true
+  ansible.builtin.slurp:
+    src: '{{ item.item.path }}'
+  loop: '{{ jb_stable_proposed_stat.results }}'
+  when: item.stat.exists and item.stat.isreg
+  register: jb_stable_proposed_content
+
+- name: Require any managed proposed configuration matches the reviewed repository format
+  ansible.builtin.assert:
+    that: not item.item.stat.exists or (item.content is defined and (item.content | b64decode | trim) == item.item.item.expected)
+    fail_msg: 'Unexpected proposed configuration at {{ item.item.item.path }}; owner review required before any change.'
+  loop: '{{ jb_stable_proposed_content.results }}'
+  loop_control:
+    label: '{{ item.item.item.path }}'
+
+- name: Read active APT origins before stable source reconciliation
+  ansible.builtin.command: apt-cache policy
+  changed_when: false
+  register: jb_stable_origins_before
+
+- name: Report proposed source disposition and active origin evidence
+  ansible.builtin.debug:
+    msg:
+      reviewed_present_files: '{{ jb_stable_proposed_stat.results | selectattr("stat.exists") | map(attribute="item.path") | list }}'
+      proposed_origin_lines: '{{ jb_stable_origins_before.stdout_lines | select("search", "noble-proposed") | list }}'
+      planned_actions: Preserve matching source/preferences in private backups, disable those files only, refresh signed stable indexes.
+
+- name: Reconcile the reviewed APT source policy to stable Noble
+  when: jb_stable_apply | bool
+  block:
+    - name: Check destination of the private proposed file backup
+      become: true
+      ansible.builtin.stat:
+        path: '{{ item.item.path }}.noble-disabled'
+        checksum_algorithm: sha256
+        follow: false
+      loop: '{{ jb_stable_proposed_stat.results | selectattr("stat.exists") | list }}'
+      register: jb_stable_proposed_backup_stat
+
+    - name: Refuse conflicting existing backups
+      ansible.builtin.assert:
+        that: not item.stat.exists or (item.stat.isreg and item.stat.checksum == item.item.stat.checksum)
+        fail_msg: 'Preserve or review existing backup {{ item.item.item.path }}.noble-disabled before applying.'
+      loop: '{{ jb_stable_proposed_backup_stat.results }}'
+      loop_control:
+        label: '{{ item.item.item.path }}'
+
+    - name: Back up the exact reviewed proposed source and preference
+      become: true
+      ansible.builtin.copy:
+        src: '{{ item.item.path }}'
+        dest: '{{ item.item.path }}.noble-disabled'
+        remote_src: true
+        mode: '0600'
+        owner: root
+        group: root
+        force: false
+      loop: '{{ jb_stable_proposed_stat.results | selectattr("stat.exists") | list }}'
+
+    - name: Verify backups match the original source bytes before removing active copies
+      become: true
+      ansible.builtin.stat:
+        path: '{{ item.item.path }}.noble-disabled'
+        checksum_algorithm: sha256
+      loop: '{{ jb_stable_proposed_stat.results | selectattr("stat.exists") | list }}'
+      register: jb_stable_proposed_backups
+      failed_when: jb_stable_proposed_backups.stat.checksum | default('') != item.stat.checksum
+
+    - name: Remove only the reviewed active proposed source and preference
+      become: true
+      ansible.builtin.file:
+        path: '{{ item.item.path }}'
+        state: absent
+      loop: '{{ jb_stable_proposed_stat.results | selectattr("stat.exists") | list }}'
+
+    - name: Refresh signed package indexes without installing packages  # noqa command-instead-of-module
+      become: true
+      ansible.builtin.command: apt-get update --error-on=any
+      changed_when: false
+      register: jb_stable_refresh
+
+    - name: Read effective package origins after stable reconciliation
+      ansible.builtin.command: apt-cache policy
+      changed_when: false
+      register: jb_stable_origins_after
+
+    - name: Report refreshed APT origin and backup evidence
+      ansible.builtin.debug:
+        msg:
+          index_refresh: '{{ jb_stable_refresh.stdout_lines + jb_stable_refresh.stderr_lines }}'
+          disabled_file_backups: '{{ jb_stable_proposed_backups.results | map(attribute="stat.path") | list }}'
+          remaining_proposed_origins: '{{ jb_stable_origins_after.stdout_lines | select("search", "noble-proposed") | list }}'
+
+    - name: Require no active Noble proposed source
+      ansible.builtin.assert:
+        that: jb_stable_origins_after.stdout is not search('noble-proposed|a=noble-proposed')
+        fail_msg: 'Another proposed source remains active. Review APT origin output: {{ jb_stable_origins_after.stdout_lines }}'
+        success_msg: 'Stable signed Noble indexes verified; repository-owned proposed policy preserved in .noble-disabled backups.'

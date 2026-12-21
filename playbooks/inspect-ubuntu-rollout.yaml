@@ -1,0 +1,133 @@
+---
+- name: Inspect joined TinyDev hosts for the Ubuntu LTS rollout
+  hosts: masters:workers
+  gather_facts: true
+  vars_files:
+    - vars/k8s.yaml
+  tasks:
+    - name: Read installed Kubernetes and runtime package versions
+      ansible.builtin.command:
+        argv: [dpkg-query, -W, '-f=${Version}', '{{ item }}']
+        expand_argument_vars: false
+      loop: [kubeadm, kubelet, kubectl, containerd.io, runsc, containerd-shim-runsc-v1]
+      changed_when: false
+      failed_when: false
+      register: jb_ubuntu_versions
+
+    - name: Read package holds
+      ansible.builtin.command: apt-mark showhold
+      changed_when: false
+      register: jb_ubuntu_holds
+
+    - name: Read candidate package policy
+      ansible.builtin.command: apt-cache policy kubeadm kubelet kubectl containerd.io runsc containerd-shim-runsc-v1
+      changed_when: false
+      register: jb_ubuntu_policy
+
+    - name: Read active APT source origins
+      ansible.builtin.command: apt-cache policy
+      changed_when: false
+      register: jb_ubuntu_origins
+
+    - name: Inspect reviewed third party source definitions and paths
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -c
+          - |
+            from pathlib import Path
+            import json
+            paths = [Path('/etc/apt/sources.list')]
+            paths.extend(Path('/etc/apt/sources.list.d').glob('*.list'))
+            paths.extend(Path('/etc/apt/sources.list.d').glob('*.sources'))
+            origins = ('pkgs.k8s.io/', 'download.docker.com/linux/ubuntu', 'storage.googleapis.com/gvisor/releases')
+            definitions = {}
+            for path in paths:
+                if not path.is_file():
+                    continue
+                contents = path.read_text()
+                if any(origin in contents for origin in origins):
+                    definitions[str(path)] = [line for line in contents.splitlines()
+                        if any(origin in line for origin in origins)
+                        or line.startswith(('Types:', 'Suites:', 'Components:', 'Architectures:', 'Signed-By:', 'Enabled:'))]
+            print(json.dumps(definitions))
+      changed_when: false
+      register: jb_ubuntu_source_definitions
+
+    - name: Read root, runtime and boot filesystem space
+      ansible.builtin.command: >-
+        df -B1 / /var /boot {{ '/boot/firmware' if inventory_hostname in groups.get('pi-workers', []) else '' }}
+      changed_when: false
+      register: jb_ubuntu_space
+
+    - name: Inspect Pi boot firmware on applicable workers
+      become: true
+      ansible.builtin.command: rpi-eeprom-update
+      changed_when: false
+      failed_when: false
+      register: jb_ubuntu_eeprom
+      when: inventory_hostname in groups.get('pi-workers', [])
+
+    - name: Inspect containerd configuration checksum
+      become: true
+      ansible.builtin.stat:
+        path: /etc/containerd/config.toml
+        checksum_algorithm: sha256
+      register: jb_ubuntu_config
+
+    - name: Inspect effective containerd runtime configuration
+      become: true
+      ansible.builtin.command: containerd config dump
+      changed_when: false
+      register: jb_ubuntu_runtime
+      tags: [runtime]
+
+    - name: Report effective runtime flags without exposing full configuration
+      ansible.builtin.debug:
+        msg:
+          version_v4: "{{ 'version = 4' in jb_ubuntu_runtime.stdout_lines }}"
+          systemd_cgroups: "{{ 'SystemdCgroup = true' in jb_ubuntu_runtime.stdout }}"
+          runsc: "{{ 'io.containerd.runsc.v1' in jb_ubuntu_runtime.stdout }}"
+      tags: [runtime]
+
+    - name: Gather kubelet and containerd service state
+      ansible.builtin.service_facts:
+
+    - name: Simulate available stable updates  # noqa command-instead-of-module
+      ansible.builtin.command: apt-get -s dist-upgrade
+      changed_when: false
+      register: jb_ubuntu_simulation
+      failed_when: false
+
+    - name: Read normal LTS release offer
+      ansible.builtin.command: do-release-upgrade -c
+      environment:
+        LC_ALL: C
+      changed_when: false
+      failed_when: false
+      register: jb_ubuntu_offer
+      when: ansible_facts['distribution_release'] == 'noble'
+
+    - name: Report host preflight evidence
+      ansible.builtin.debug:
+        msg:
+          hostname: '{{ ansible_facts.hostname }}'
+          architecture: '{{ ansible_facts.architecture }}'
+          release: '{{ ansible_facts.distribution_release }}'
+          kernel: '{{ ansible_facts.kernel }}'
+          packages: '{{ jb_ubuntu_versions.results | map(attribute="stdout") | list }}'
+          holds: '{{ jb_ubuntu_holds.stdout_lines }}'
+          package_policy: '{{ jb_ubuntu_policy.stdout_lines | select("search", "^[^ ]|^  Installed:|^  Candidate:") | list }}'
+          sources: '{{ jb_ubuntu_source_definitions.stdout | from_json }}'
+          proposed_active: '{{ jb_ubuntu_origins.stdout is search("noble-proposed|resolute-proposed") }}'
+          filesystem_space: '{{ jb_ubuntu_space.stdout_lines }}'
+          eeprom: '{{ jb_ubuntu_eeprom.stdout_lines | default([]) }}'
+          containerd_config_sha256: '{{ jb_ubuntu_config.stat.checksum | default("missing") }}'
+          containerd_v4: "{{ 'version = 4' in jb_ubuntu_runtime.stdout_lines }}"
+          systemd_cgroups: "{{ 'SystemdCgroup = true' in jb_ubuntu_runtime.stdout }}"
+          runsc_runtime: '{{ jb_ubuntu_runtime.stdout is search("io.containerd.runsc.v1") }}'
+          containerd_service: '{{ ansible_facts.services.get("containerd.service", {}).state | default("missing") }}'
+          kubelet_service: '{{ ansible_facts.services.get("kubelet.service", {}).state | default("missing") }}'
+          apt_simulation_rc: '{{ jb_ubuntu_simulation.rc }}'
+          apt_simulation_summary: '{{ jb_ubuntu_simulation.stdout_lines | select("search", "^[0-9]+ upgraded|^Inst |^Remv ") | list }}'
+          normal_lts_offer: '{{ jb_ubuntu_offer.stdout_lines | default([]) }}'

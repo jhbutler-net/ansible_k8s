@@ -1,0 +1,35 @@
+---
+# Joel accepted these cleanup-specific interruptions after reviewing the live placement.
+# Run only the exact worker scope and review #409 before approving the current source.
+jb_maintenance_host: k8s-worker1
+jb_cleanup_accepted_downtime:
+  - cert-manager/Deployment/cert-manager-cainjector
+  - cert-manager/Deployment/cert-manager-webhook
+  - mariadb/StatefulSet/mariadb
+jb_cleanup_accepted_emptydir: []
+jb_cleanup_accepted_emptydir_volumes: []
+# Existing warning set only. Owner review and #385 acceptance are required before disruption.
+jb_cleanup_accepted_ceph_warnings:
+  - AUTH_INSECURE_CLIENT_KEY_TYPE
+  - AUTH_INSECURE_KEYS_ALLOWED
+  - AUTH_INSECURE_KEYS_CREATABLE
+# Latest patch-session restore named in #385; the live gate must confirm it after owner acceptance.
+jb_cleanup_verified_restore: k8s-patch-restore-4a58baa4cc
+jb_cleanup_post_checks:
+  - ['-n', 'cert-manager', 'rollout', 'status', 'deployment/cert-manager-cainjector', '--timeout=5m']
+  - ['-n', 'cert-manager', 'rollout', 'status', 'deployment/cert-manager-webhook', '--timeout=5m']
+  - ['-n', 'mariadb', 'wait', '--for=condition=Ready', 'pod/mariadb-0', '--timeout=5m']
+jb_cleanup_data_checks:
+  - - '-n'
+    - mariadb
+    - exec
+    - sts/mariadb
+    - '-c'
+    - mariadb
+    - '--'
+    - sh
+    - '-ec'
+    - >-
+      MYSQL_PWD="$MYSQL_PASSWORD" mariadb --host=mariadb.mariadb.svc --user="$MYSQL_USER"
+      --database="$MYSQL_DATABASE" --batch --skip-column-names
+      --execute='SELECT 1; SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE();'

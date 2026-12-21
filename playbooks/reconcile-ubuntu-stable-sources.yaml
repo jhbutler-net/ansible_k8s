@@ -1,0 +1,27 @@
+---
+- name: Inspect or reconcile stable Noble sources before the Ubuntu LTS rollout
+  hosts: masters:workers
+  serial: "{{ 1 if jb_stable_mode == 'apply' else '100%' }}"
+  any_errors_fatal: true
+  vars_files:
+    - vars/ubuntu-stable-sources.yaml
+  vars:
+    jb_stable_mode: inspect
+    jb_stable_apply: '{{ jb_stable_mode == "apply" }}'
+  tasks:
+    - name: Require matching Ubuntu Noble hosts and explicitly approved target list for apply
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.hostname == inventory_hostname
+          - ansible_facts.distribution_release == 'noble'
+          - ansible_facts.architecture in ['aarch64', 'x86_64']
+          - jb_stable_mode in ['inspect', 'apply']
+          - not ansible_check_mode
+          - >-
+            not jb_stable_apply | bool or
+            (jb_maintenance_approval | default('') | length > 0 and
+             ansible_play_hosts_all | sort == jb_stable_approved_hosts | default([]) | sort)
+        fail_msg: Select exact approved hosts and owner approval before changing APT source policy.
+
+    - name: Inspect or apply reviewed stable sources
+      ansible.builtin.import_tasks: tasks/ubuntu-stable-sources.yaml

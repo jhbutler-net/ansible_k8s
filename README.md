@@ -49,3 +49,9 @@ for the unjoined spare rehearsal, worker pilots and owner-led fleet sequence.
 The unjoined-host preparation and reconciliation, release and firmware playbooks default to inspection of one explicitly
 selected host. Worker mutations require the reviewed owner approval and a
 completed normal drain; verify workload and storage recovery before uncordon.
+
+Before the joined release pilots, use the read-only rollout and capacity audits,
+`cleanup-ubuntu-worker.yaml` for owner-approved seven-day log/cache cleanup and
+conditional native kubelet GC, and `reconcile-ubuntu-stable-sources.yaml` for the
+reviewed stable Noble source transition. See the runbook for the exact worker
+scopes, approval records, before/after evidence, and interrupted-cleanup recovery.
