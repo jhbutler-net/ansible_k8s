@@ -1,0 +1,327 @@
+---
+- name: Inspect or execute one owner-approved joined Ubuntu LTS pilot
+  hosts: workers
+  serial: 1
+  any_errors_fatal: true
+  vars_files:
+    - vars/k8s.yaml
+    - vars/k8s-patch.yaml
+    - vars/ubuntu-stable-sources.yaml
+    - vars/ubuntu-worker-preparation.yaml
+    - vars/ubuntu-release-upgrade.yaml
+    - vars/ubuntu-release-reconcile.yaml
+  vars:
+    jb_pilot_mode: inspect
+    jb_cleanup_report_mode: 'pilot-{{ jb_pilot_mode }}'
+    jb_cleanup_min_free_bytes: 16106127360
+    jb_cleanup_report_outcome: incomplete
+  tasks:
+    - name: Require an exact pilot target, reviewed architecture and host recovery path
+      ansible.builtin.assert:
+        that:
+          - ansible_play_hosts_all | length == 1
+          - inventory_hostname == jb_maintenance_host | default('')
+          - ansible_facts.hostname == inventory_hostname
+          - ansible_facts.distribution_release == ('resolute' if jb_pilot_mode == 'resume' else 'noble')
+          - ansible_facts.architecture == jb_pilot_architecture | default('')
+          - jb_pilot_mode in ['inspect', 'apply', 'resume']
+          - jb_pilot_resolute_containerd_package | default('') is match('^2\\.4\\.2-.*ubuntu\\.26\\.04.*resolute$')
+          - jb_cleanup_accepted_downtime is defined
+          - jb_cleanup_accepted_emptydir is defined
+          - jb_cleanup_accepted_emptydir_volumes is defined
+          - jb_cleanup_accepted_ceph_warnings is defined
+          - jb_cleanup_verified_restore | default('') | length > 0
+          - jb_pilot_mode == 'inspect' or (jb_maintenance_approval | default('') | length > 0 and jb_pilot_recovery_path | default('') | length > 0)
+          - not ansible_check_mode
+        fail_msg: Select one approved worker, the exact package and outage policy, and a recorded host recovery path before applying.
+
+    - name: Initialize the private pilot report
+      ansible.builtin.import_tasks: tasks/ubuntu-cleanup-report-init.yaml
+
+    - name: Inspect and execute the selected pilot with durable evidence
+      block:
+        - name: Use the reviewed node-specific availability policy with all cluster checks active
+          ansible.builtin.set_fact:
+            jb_k8s_disabled_checks: []
+            jb_k8s_accepted_downtime: '{{ jb_cleanup_accepted_downtime }}'
+            jb_k8s_accepted_emptydir: '{{ jb_cleanup_accepted_emptydir }}'
+            jb_k8s_accepted_ceph_warnings: '{{ jb_cleanup_accepted_ceph_warnings }}'
+            jb_k8s_verified_restore: '{{ jb_cleanup_verified_restore }}'
+            jb_k8s_service_probes: '{{ jb_cleanup_service_probes | default([]) }}'
+
+        - name: Inspect the initial Noble host and cluster before any disruption
+          when: jb_pilot_mode != 'resume'
+          block:
+            - name: Inspect the reviewed worker preparation and existing stable package policy
+              ansible.builtin.include_tasks: tasks/ubuntu-worker-preparation.yaml
+              vars:
+                jb_maintenance_mode: inspect
+
+            - name: Inspect the normal LTS offer and exact candidate pins including gVisor
+              ansible.builtin.include_tasks: tasks/ubuntu-release-upgrade.yaml
+              vars:
+                jb_maintenance_mode: inspect
+                jb_containerd_package: '{{ jb_worker_noble_containerd }}'
+                jb_release_gvisor_package: '{{ jb_worker_gvisor_package }}'
+
+            - name: Verify the exact current source definitions and reviewed keyrings before the drain
+              become: true
+              ansible.builtin.script:
+                cmd: >-
+                  {{ (playbook_dir ~ '/../scripts/ubuntu-joined-source-plan.py') | quote }}
+                  --arch {{ jb_dpkg_arch }} --gvisor-date {{ jb_worker_gvisor_package.split('.')[0] }}
+              changed_when: false
+              register: jb_pilot_source_plan
+
+            - name: Verify keyring identity against pre-pilot readback
+              become: true
+              ansible.builtin.stat:
+                path: '{{ item.key }}'
+                checksum_algorithm: sha256
+              loop: '{{ jb_joined_keyring_sha256 | dict2items }}'
+              register: jb_pilot_keyrings
+              failed_when: not jb_pilot_keyrings.stat.exists or jb_pilot_keyrings.stat.checksum != item.value
+
+            - name: Require stable origins, supported firmware and valid root headroom for the start of the pilot
+              ansible.builtin.assert:
+                that:
+                  - jb_release_offer.stdout is search('26\\.04\\.1 LTS')
+                  - jb_stable_origins_before.stdout is not search('noble-proposed|resolute-proposed')
+                  - jb_release_space.stdout_lines[1].split()[3] | int >= jb_cleanup_min_free_bytes | int
+                  - not (inventory_hostname in groups.get('pi-workers', [])) or jb_eeprom_current | int >= jb_eeprom_minimum | int
+                fail_msg: Reconcile stable sources, firmware and root capacity before selecting the joined pilot.
+
+            - name: Record inspected root free capacity for the pilot report
+              ansible.builtin.set_fact:
+                jb_cleanup_free_bytes: '{{ jb_release_space.stdout_lines[1].split()[3] | int }}'
+
+            - name: Verify Kubernetes, API, etcd, capacity, workloads, storage, network and existing backup/restore before disruption
+              ansible.builtin.include_tasks: tasks/k8s-patch-gate.yaml
+              loop: '{{ jb_k8s_cluster_categories | reject("equalto", "baseline") | list }}'
+              loop_control:
+                loop_var: jb_k8s_gate_category
+              vars:
+                jb_k8s_gate_phase: before
+                jb_k8s_gate_node: '{{ inventory_hostname }}'
+
+            - name: Save the completed host and cluster preflight evidence
+              ansible.builtin.include_tasks: tasks/ubuntu-cleanup-report-write.yaml
+              vars:
+                jb_cleanup_report_phase: pilot-preflight
+                jb_cleanup_report_status: running
+
+        - name: Execute the one explicitly approved joined release transition
+          when: jb_pilot_mode == 'apply'
+          block:
+            - name: Verify the owner admin context against the selected worker
+              ansible.builtin.include_tasks: tasks/ubuntu-cleanup-owner-context.yaml
+              vars:
+                jb_cleanup_context_needs_eviction: true
+
+            - name: Allocate a private original workload and PVC baseline on the management host
+              become: true
+              delegate_to: '{{ jb_drain_host }}'
+              ansible.builtin.tempfile:
+                state: directory
+                path: /var/tmp
+                prefix: ubuntu-pilot-baseline-
+              register: jb_pilot_baseline_dir
+
+            - name: Capture original workload and PVC identities
+              become: true
+              delegate_to: '{{ jb_drain_host }}'
+              ansible.builtin.script:
+                cmd: >-
+                  {{ (playbook_dir ~ '/../scripts/kubernetes-patch-gate.py') | quote }} capture
+                  --config {{ jb_k8s_gate_config | to_json | quote }} --baseline {{ (jb_pilot_baseline_dir.path ~ '/baseline.json') | quote }}
+                executable: /usr/bin/python3
+              changed_when: true
+
+            - name: Record the original pilot baseline path
+              ansible.builtin.set_fact:
+                jb_cleanup_baseline_path: '{{ jb_pilot_baseline_dir.path }}/baseline.json'
+
+            - name: Capture approved application probe results before interruption
+              delegate_to: localhost
+              ansible.builtin.command:
+                argv: '{{ ["kubectl", "--context", jb_cleanup_controller_context] + item }}'
+              loop: '{{ jb_cleanup_data_checks | default([]) }}'
+              changed_when: false
+              register: jb_cleanup_data_baseline
+
+            - name: Save the original baseline and owner recovery path before cordoning
+              ansible.builtin.include_tasks: tasks/ubuntu-cleanup-report-write.yaml
+              vars:
+                jb_cleanup_report_phase: pilot-baseline
+                jb_cleanup_report_status: running
+
+            - name: Cordon the selected worker using the verified owner admin context
+              delegate_to: localhost
+              ansible.builtin.command: kubectl --context {{ jb_cleanup_controller_context | quote }} cordon {{ inventory_hostname }}
+              changed_when: true
+
+            - name: Record that failures must leave the worker cordoned
+              ansible.builtin.set_fact:
+                jb_pilot_cordoned: true
+
+            - name: Perform the reviewed normal eviction drain
+              ansible.builtin.include_tasks: tasks/ubuntu-worker-normal-drain.yaml
+
+            - name: Save the evidence at the drain boundary
+              ansible.builtin.include_tasks: tasks/ubuntu-cleanup-report-write.yaml
+              vars:
+                jb_cleanup_report_phase: pilot-drained
+                jb_cleanup_report_status: running
+
+            - name: Run default cleanup and the held stable Noble package preparation
+              ansible.builtin.include_tasks: tasks/ubuntu-worker-preparation.yaml
+              vars:
+                jb_maintenance_mode: apply
+
+            - name: Record the prepared held package checkpoint before the release upgrade
+              ansible.builtin.include_tasks: tasks/ubuntu-cleanup-report-write.yaml
+              vars:
+                jb_cleanup_report_phase: pilot-noble-prepared
+                jb_cleanup_report_status: running
+
+            - name: Upgrade the drained worker to Ubuntu 26.04.1
+              ansible.builtin.include_tasks: tasks/ubuntu-release-upgrade.yaml
+              vars:
+                jb_maintenance_mode: apply
+                jb_containerd_package: '{{ jb_worker_noble_containerd }}'
+                jb_release_gvisor_package: '{{ jb_worker_gvisor_package }}'
+
+            - name: Save release and boot evidence before runtime reconciliation
+              ansible.builtin.include_tasks: tasks/ubuntu-cleanup-report-write.yaml
+              vars:
+                jb_cleanup_report_phase: pilot-resolute-booted
+                jb_cleanup_report_status: running
+
+        - name: Validate the owner-approved resume of an already-upgraded worker
+          when: jb_pilot_mode == 'resume'
+          block:
+            - name: Require the original pilot baseline from the durable report
+              ansible.builtin.assert:
+                that: jb_cleanup_baseline_path | default('') is match('^/var/tmp/ubuntu-pilot-baseline-[A-Za-z0-9_-]+/baseline[.]json$')
+
+            - name: Validate that the original baseline remains a private nonempty regular file
+              become: true
+              delegate_to: '{{ jb_drain_host }}'
+              ansible.builtin.stat:
+                path: '{{ jb_cleanup_baseline_path }}'
+                follow: false
+              register: jb_pilot_resume_baseline
+              failed_when: >-
+                not jb_pilot_resume_baseline.stat.exists or not jb_pilot_resume_baseline.stat.isreg or
+                jb_pilot_resume_baseline.stat.uid != 0 or jb_pilot_resume_baseline.stat.mode != '0600' or jb_pilot_resume_baseline.stat.size == 0
+
+            - name: Verify the selected worker is still cordoned and drained
+              ansible.builtin.include_tasks: tasks/maintenance-target.yaml
+              vars:
+                jb_maintenance_mode: apply
+
+            - name: Verify the owner admin context before continuing recovery
+              ansible.builtin.include_tasks: tasks/ubuntu-cleanup-owner-context.yaml
+              vars:
+                jb_cleanup_context_needs_eviction: false
+
+            - name: Preserve the cordon on any subsequent recovery failure
+              ansible.builtin.set_fact:
+                jb_pilot_cordoned: true
+
+            - name: Record the recovered Resolute starting checkpoint
+              ansible.builtin.include_tasks: tasks/ubuntu-cleanup-report-write.yaml
+              vars:
+                jb_cleanup_report_phase: pilot-resume
+                jb_cleanup_report_status: running
+
+        - name: Reconcile and verify the upgraded worker, then restore its placement
+          when: jb_pilot_mode in ['apply', 'resume']
+          block:
+            - name: Reconcile reviewed signed sources, Resolute containerd and the pinned gVisor release
+              ansible.builtin.include_tasks: tasks/ubuntu-release-reconcile.yaml
+              vars:
+                jb_maintenance_mode: apply
+                jb_reconcile_joined_worker: true
+                jb_noble_containerd_package: '{{ jb_worker_noble_containerd }}'
+                jb_containerd_package: '{{ jb_pilot_resolute_containerd_package }}'
+                jb_release_gvisor_package: '{{ jb_worker_gvisor_package }}'
+
+            - name: Verify release, kernel, held package versions, runtime and Ready while still cordoned
+              ansible.builtin.include_tasks: tasks/ubuntu-release-upgrade.yaml
+              vars:
+                jb_maintenance_mode: verify
+                jb_containerd_package: '{{ jb_pilot_resolute_containerd_package }}'
+                jb_release_gvisor_package: '{{ jb_worker_gvisor_package }}'
+
+            - name: Save verified release and runtime evidence before returning to scheduling
+              ansible.builtin.include_tasks: tasks/ubuntu-cleanup-report-write.yaml
+              vars:
+                jb_cleanup_report_phase: pilot-runtime-verified
+                jb_cleanup_report_status: running
+
+            - name: Return the worker to scheduling and verify original cluster, RBD and workload recovery
+              ansible.builtin.include_tasks: tasks/ubuntu-cleanup-placement-recovery.yaml
+
+            - name: Verify actual gVisor scheduling and DNS on the upgraded worker
+              ansible.builtin.include_tasks: tasks/ubuntu-pilot-gvisor-smoke.yaml
+
+            - name: Verify cluster health and PVC identities after the gVisor smoke test
+              ansible.builtin.include_tasks: tasks/k8s-patch-gate.yaml
+              loop: '{{ jb_k8s_cluster_categories | reject("in", jb_k8s_placement_categories) | list }}'
+              loop_control:
+                loop_var: jb_k8s_gate_category
+              vars:
+                jb_k8s_gate_phase: after
+                jb_k8s_gate_node: '{{ inventory_hostname }}'
+                jb_k8s_gate_baseline: '{{ jb_cleanup_baseline_path }}'
+
+            - name: Record final actual root space
+              ansible.builtin.command: df -B1 --output=source,size,avail /
+              register: jb_pilot_final_space
+              changed_when: false
+
+            - name: Record the final capacity and successful pilot recovery status
+              ansible.builtin.set_fact:
+                jb_cleanup_free_bytes: '{{ jb_pilot_final_space.stdout_lines[1].split()[-1] | int }}'
+                jb_pilot_completed: true
+
+        - name: Require the full completion gate for a requested upgrade or resume
+          ansible.builtin.assert:
+            that: jb_pilot_mode == 'inspect' or jb_pilot_completed | default(false) | bool
+            fail_msg: The pilot remains incomplete; consult the saved checkpoint report.
+
+        - name: Report successful inspection or the complete pilot
+          ansible.builtin.set_fact:
+            jb_cleanup_report_outcome: '{{ "success" if jb_pilot_completed | default(false) | bool else "inspection-complete" }}'
+      rescue:
+        - name: Record the original failed stage in the persistent report
+          ansible.builtin.set_fact:
+            jb_cleanup_report_outcome: failed
+            jb_cleanup_report_failure:
+              task: '{{ ansible_failed_task.name }}'
+              message: '{{ ansible_failed_result.msg | default("Task failed") }}'
+              rc: '{{ ansible_failed_result.rc | default(none) }}'
+              stdout: '{{ ansible_failed_result.stdout_lines | default([]) }}'
+              stderr: '{{ ansible_failed_result.stderr_lines | default([]) }}'
+
+        - name: Isolate the worker if a disruptive pilot has begun
+          delegate_to: localhost
+          ansible.builtin.command: kubectl --context {{ jb_cleanup_controller_context | quote }} cordon {{ inventory_hostname }}
+          changed_when: true
+          when: jb_pilot_cordoned | default(false) | bool
+
+        - name: Stop the failed pilot with its persistent evidence location
+          ansible.builtin.fail:
+            msg: >-
+              {{ jb_cleanup_report_failure.task }}: {{ jb_cleanup_report_failure.message }}.
+              Pilot remains incomplete. Report: {{ jb_cleanup_report_latest }}.
+      always:
+        - name: Save final pilot state and evidence for owner review
+          ansible.builtin.include_tasks: tasks/ubuntu-cleanup-report-write.yaml
+          vars:
+            jb_cleanup_report_phase: finished
+            jb_cleanup_report_status: '{{ jb_cleanup_report_outcome | default("incomplete") }}'
+  handlers:
+    - name: Import reviewed containerd restart handler
+      ansible.builtin.import_tasks: tasks/ubuntu-release-reconcile-handlers.yaml

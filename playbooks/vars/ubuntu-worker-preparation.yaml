@@ -1,0 +1,10 @@
+---
+jb_maintenance_mode: inspect
+jb_worker_gvisor_package: ''
+jb_worker_gvisor_was_held: false
+jb_worker_kubernetes_packages: [kubeadm, kubelet, kubectl]
+jb_worker_runtime_packages: "{{ ['containerd.io'] + (['runsc'] if jb_worker_gvisor_package | length > 0 else []) }}"
+jb_cleanup_apply: '{{ jb_maintenance_mode == "apply" }}'
+jb_cleanup_log_days: 7
+jb_cleanup_min_free_bytes: 16106127360
+jb_stable_apply: '{{ jb_maintenance_mode == "apply" }}'

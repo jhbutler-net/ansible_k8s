@@ -1,0 +1,78 @@
+---
+- name: Verify the existing gVisor RuntimeClass handler and target worker label
+  become: true
+  delegate_to: '{{ jb_drain_host }}'
+  ansible.builtin.command: kubectl --kubeconfig=/etc/kubernetes/admin.conf get runtimeclass gvisor -o json
+  register: jb_pilot_runtimeclass
+  changed_when: false
+  failed_when: >-
+    jb_pilot_runtimeclass.rc != 0 or (jb_pilot_runtimeclass.stdout | from_json).handler != 'runsc'
+
+- name: Define a disposable gVisor smoke pod scheduled to the upgraded worker
+  ansible.builtin.set_fact:
+    jb_pilot_gvisor_smoke:
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        generateName: tinydev-ubuntu-gvisor-
+        namespace: default
+      spec:
+        runtimeClassName: gvisor
+        restartPolicy: Never
+        nodeSelector:
+          kubernetes.io/hostname: '{{ inventory_hostname }}'
+          gvisor.dev/enabled: 'true'
+        containers:
+          - name: smoke
+            image: docker.io/library/busybox:1.36
+            command: ['/bin/sh', '-ec', 'nslookup kubernetes.default.svc.cluster.local; echo tinydev-gvisor-smoke-ok']
+
+- name: Exercise the gVisor runtime and DNS on the exact recovered worker
+  block:
+    - name: Create a uniquely named disposable gVisor smoke pod
+      become: true
+      delegate_to: '{{ jb_drain_host }}'
+      ansible.builtin.command:
+        argv: [kubectl, --kubeconfig=/etc/kubernetes/admin.conf, create, -f, '-', -o, 'jsonpath={.metadata.name}']
+        stdin: '{{ jb_pilot_gvisor_smoke | to_json }}'
+      register: jb_pilot_gvisor_pod
+      changed_when: true
+
+    - name: Wait for the gVisor DNS smoke test to succeed
+      become: true
+      delegate_to: '{{ jb_drain_host }}'
+      ansible.builtin.command: >-
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf wait
+        --for=jsonpath='{.status.phase}'=Succeeded -n default pod/{{ jb_pilot_gvisor_pod.stdout }} --timeout=5m
+      changed_when: false
+
+    - name: Verify the smoke pod actually ran on the selected worker
+      become: true
+      delegate_to: '{{ jb_drain_host }}'
+      ansible.builtin.command: >-
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf get pod {{ jb_pilot_gvisor_pod.stdout }} -n default
+        -o jsonpath={.spec.nodeName}
+      register: jb_pilot_gvisor_node
+      changed_when: false
+      failed_when: jb_pilot_gvisor_node.stdout != inventory_hostname
+
+    - name: Read the gVisor smoke test output
+      become: true
+      delegate_to: '{{ jb_drain_host }}'
+      ansible.builtin.command: kubectl --kubeconfig=/etc/kubernetes/admin.conf logs -n default {{ jb_pilot_gvisor_pod.stdout }}
+      register: jb_pilot_gvisor_result
+      changed_when: false
+      failed_when: jb_pilot_gvisor_result.rc != 0 or 'tinydev-gvisor-smoke-ok' not in jb_pilot_gvisor_result.stdout
+
+    - name: Report actual gVisor runtime and DNS success
+      ansible.builtin.debug:
+        var: jb_pilot_gvisor_result.stdout_lines
+  always:
+    - name: Delete only the uniquely created smoke pod
+      become: true
+      delegate_to: '{{ jb_drain_host }}'
+      ansible.builtin.command: >-
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf delete pod -n default {{ jb_pilot_gvisor_pod.stdout }}
+        --ignore-not-found --wait=true --timeout=2m
+      changed_when: true
+      when: jb_pilot_gvisor_pod is defined and jb_pilot_gvisor_pod.stdout | default('') | length > 0 and jb_pilot_gvisor_pod.rc | default(1) == 0

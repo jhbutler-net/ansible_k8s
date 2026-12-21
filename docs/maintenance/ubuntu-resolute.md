@@ -119,7 +119,7 @@ uv run ansible-playbook -i cluster.yaml playbooks/reconcile-ubuntu-stable-source
   -e jb_stable_mode=apply -e jb_maintenance_approval=https://github.com/jhbutler-net/BareMetalK8s/issues/411
 ```
 
-Review each successful origin/backup report and rerun the joined-host inspection. The new `prepare-ubuntu-worker.yaml` reuses the default cleanup and stable-source tasks before applying approved Noble updates to an already drained worker and temporarily holding its existing reviewed Kubernetes, containerd and gVisor packages. The joined release-upgrade and post-release runtime/source reconciliation, including gVisor and the pilot orchestration/recovery gates, still require separate source review before applying that preparation stage to joined workers.
+Review each successful origin/backup report and rerun the joined-host inspection. The joined pilot entrypoint below reuses the default cleanup and stable-source tasks, then preserves the exact held Kubernetes and runtime package versions through Noble preparation and Resolute reconciliation. Review the exact merged pilot source with Joel before running it.
 
 ## EEPROM rehearsal and worker stages
 
@@ -220,6 +220,44 @@ uv run ansible-playbook -i 192.168.88.209, playbooks/upgrade-ubuntu-release.yaml
 ```
 
 Verify mode checks the kernel, exact package versions, holds, package availability, config and runtime; on a worker also Ready, Kubernetes patch and cordon. Confirm host reboot, SSH, time, interfaces/routes, mounts, system logs and `dpkg --audit`. Retain the containerd hold until Joel explicitly reviews future runtime upgrade policy. The spare is accepted only after owner readback; ARM64 joined and AMD64 rehearsal remain distinct. Ubuntu guidance: [release upgrade](https://documentation.ubuntu.com/server/how-to/software/upgrade-your-release/).
+
+## Joined-node pilot orchestration (#387)
+
+After #385/#398 and the three remediation blockers (#409/#410/#411) are closed, Joel approved running one ARM64 and one AMD64 OS pilot before returning to the ESO and KSM Helm reviews (#328/#329). Their existing application/metrics health checks remain mandatory. Review the outcome of both pilots before any fleet rollout.
+
+Start with `k8s-worker4`, which has only DaemonSets at the current placement check, no approved ordinary-workload interruption or emptyDir loss, and ample root and firmware space. Joel accepted its physical-access and reimage/reprovision recovery path. The checked-in `vars/ubuntu-pilot-worker4.yaml` records the exact inspected architecture and runtime packages/config, keyring hashes, existing restore record and three accepted CephX warnings. If new ordinary workloads, temporary volumes, or any different source/keyring/package state are found, the playbook stops before unreviewed disruption. The second AMD64 scope is selected from fresh placement and Ceph safe-to-stop evidence after ARM64 acceptance. It requires its own reviewed file, recovery path and workload-specific availability decisions.
+
+From the merged Ansible checkout, Joel first runs the inspect mode using the reviewed admin context:
+
+```sh
+uv run ansible-playbook -i cluster.yaml playbooks/upgrade-ubuntu-joined-worker.yaml \
+  --limit k8s-worker4 -e @playbooks/vars/ubuntu-pilot-worker4.yaml
+```
+
+The inspect phase reports the held-package candidate simulation (stable updates may remain pending until the drained preparation), source plan, firmware and headroom, plus existing API/etcd, controller, ESO/KSM, database, network, Ceph, CSI and backup/restore health. Review the persistent JSON before approving the exact operation. Once Joel records the approval under #387, execute the same single-target scope:
+
+```sh
+uv run ansible-playbook -i cluster.yaml playbooks/upgrade-ubuntu-joined-worker.yaml \
+  --limit k8s-worker4 -e @playbooks/vars/ubuntu-pilot-worker4.yaml \
+  -e jb_pilot_mode=apply \
+  -e jb_maintenance_approval=https://github.com/jhbutler-net/BareMetalK8s/issues/387
+```
+
+The playbook verifies the target identity and policy, captures workload/PVC identities, checks existing backup and restore records, performs ordinary eviction, and preserves the cordon through host preparation, the LTS upgrade and post-release reconciliation. It holds Kubernetes 1.36.8, the existing Docker Noble containerd 2.4.2 build and gVisor `20261102.0`; simulates exact candidate pins to clear the upgrader's prerequisite; activates the new Pi boot assets if applicable; verifies actual Resolute/Linux 7.0+; restores verified third-party source definitions; aligns Docker containerd to `2.4.2-1~ubuntu.26.04~resolute`; preserves the gVisor package with its dated signed `20261102` suite, and retains the runtime holds pending pilot acceptance. The ordinary moving gVisor `release` suite had already advanced beyond the installed version, while the [dated repository](https://gvisor.dev/docs/user_guide/install/#specific-release) published the exact package for both architectures. The inspected old source files are backed up before disabling them. A source file containing unrelated or unknown entries stops reconciliation rather than overwriting it.
+
+Before restoring scheduling, the playbook verifies the containerd configuration checksum, running services, actual host kernel and matching updated Ready node state, package versions, holds and signed sources. It then uncordons, checks the original cluster and PVC baseline, exercises RBD provision/write/read/remount/snapshot recovery and verifies an actual gVisor runtime pod scheduled to the upgraded worker with DNS. It rechecks service and storage recovery after the smoke tests. A failure after cordon retains isolation and records the failed stage. The report includes the boot, packages, config, source plan, original baseline, storage/gVisor checks and failed-stage details in `~/.local/state/ansible-k8s/ubuntu-cleanup/k8s-worker4/latest-pilot-apply.json`, with a unique per-run directory and individual phase JSON. Inspect mode writes `latest-pilot-inspect.json`. The agent can read these reports without extracting console output.
+
+If the worker has already booted Resolute, remains drained and cordoned, and failed before successful recovery, review the last checkpoint and record explicit retry approval. The original baseline is saved in the local `latest-pilot-resume-vars.json`; resume skips the Noble preparation and release transition and retries the reviewed reconciliation/verification/recovery. Recover the original kubelet configuration first if a GC recovery marker remains. If the host fails to boot, use the accepted physical-access and reprovision path; never run the release upgrader again on Resolute. If a failure after uncordon leaves new ordinary workloads on the worker, review a fresh drain scope before resuming.
+
+```sh
+uv run ansible-playbook -i cluster.yaml playbooks/upgrade-ubuntu-joined-worker.yaml \
+  --limit k8s-worker4 -e @playbooks/vars/ubuntu-pilot-worker4.yaml \
+  -e jb_pilot_mode=resume \
+  -e @"$HOME/.local/state/ansible-k8s/ubuntu-cleanup/k8s-worker4/latest-pilot-resume-vars.json" \
+  -e jb_maintenance_approval=https://github.com/jhbutler-net/BareMetalK8s/issues/387
+```
+
+Review the report and current cluster readback with Joel before selecting and approving the second architecture pilot.
 
 ## Joined workloads and control plane
 

@@ -10,6 +10,16 @@
       updated_utc: '{{ now(utc=true, fmt="%Y-%m-%dT%H:%M:%SZ") }}'
       approval: '{{ jb_maintenance_approval | default("") }}'
       native_gc_approval: '{{ jb_cleanup_gc_approval | default("") }}'
+      pilot_recovery_path: '{{ jb_pilot_recovery_path | default("") }}'
+      ubuntu_release: '{{ ansible_facts.distribution_release | default("") }}'
+      running_kernel: '{{ ansible_facts.kernel | default("") }}'
+      pilot_containerd_sha256: '{{ jb_release_containerd_config.stat.checksum | default(jb_worker_config.stat.checksum | default("")) }}'
+      pilot_package_versions: '{{ jb_release_versions.results | default([]) | map(attribute="stdout", default="") | list }}'
+      pilot_package_holds: '{{ jb_release_holds.stdout_lines | default([]) }}'
+      pilot_gvisor_smoke: '{{ jb_pilot_gvisor_result.stdout_lines | default([]) }}'
+      pilot_lts_offer: '{{ jb_release_offer.stdout_lines | default([]) }}'
+      pilot_reconciled_sources: '{{ jb_reconcile_sources | default([]) | map(attribute="path") | list }}'
+      pilot_previous_sources: '{{ jb_reconcile_joined_previous_sources | default([]) }}'
       original_baseline_host: '{{ jb_drain_host | default("") }}'
       original_baseline_path: '{{ jb_cleanup_baseline_path | default("") }}'
       original_kubelet_sha256: '{{ jb_gc_original_stat.stat.checksum | default(jb_gc_expected_checksum | default("")) }}'
@@ -54,6 +64,7 @@
     content: '{{ jb_cleanup_report_summary | to_nice_json }}'
   loop:
     - '{{ jb_cleanup_report_file }}'
+    - '{{ jb_cleanup_report_dir.path }}/{{ jb_cleanup_report_phase }}.json'
     - '{{ jb_cleanup_report_latest }}'
   changed_when: false
 
@@ -79,6 +90,23 @@
     - jb_cleanup_report_summary.original_kubelet_sha256 | length > 0
   changed_when: false
 
+- name: Save the original pilot baseline as a directly replayable resume input
+  delegate_to: localhost
+  become: false
+  vars:
+    ansible_remote_tmp: '{{ jb_cleanup_report_local_tmp | default(lookup("ansible.builtin.env", "HOME") ~ "/.ansible/tmp") }}'
+  ansible.builtin.copy:
+    dest: '{{ item }}'
+    mode: '0600'
+    content: '{{ {"jb_cleanup_baseline_path": jb_cleanup_report_summary.original_baseline_path} | to_nice_json }}'
+  loop:
+    - '{{ jb_cleanup_report_dir.path }}/pilot-resume-vars.json'
+    - '{{ jb_cleanup_report_host_dir }}/latest-pilot-resume-vars.json'
+  when:
+    - jb_cleanup_report_mode == 'pilot-apply'
+    - jb_cleanup_report_summary.original_baseline_path | length > 0
+  changed_when: false
+
 - name: Report the persistent owner evidence location
   ansible.builtin.debug:
     msg:
@@ -87,6 +115,8 @@
       phase: '{{ jb_cleanup_report_phase }}'
       report: '{{ jb_cleanup_report_file }}'
       latest_report: '{{ jb_cleanup_report_latest }}'
+      pilot_resume_vars: >-
+        {{ jb_cleanup_report_host_dir ~ '/latest-pilot-resume-vars.json' if jb_cleanup_report_mode.startswith('pilot-') else '' }}
       recovery_vars: >-
         {{ jb_cleanup_report_host_dir ~ '/latest-recovery-vars.json'
            if (jb_cleanup_report_summary.original_baseline_path | length > 0 and jb_cleanup_report_summary.original_kubelet_sha256 | length > 0) else '' }}
