@@ -1,0 +1,77 @@
+---
+- name: Wait for Ready after kubelet configuration was restored
+  delegate_to: localhost
+  ansible.builtin.command: >-
+    kubectl --context {{ jb_cleanup_controller_context | quote }} wait
+    --for=condition=Ready node/{{ inventory_hostname }} --timeout=10m
+  changed_when: false
+
+- name: Return recovered worker to scheduling
+  delegate_to: localhost
+  ansible.builtin.command: kubectl --context {{ jb_cleanup_controller_context | quote }} uncordon {{ inventory_hostname }}
+  changed_when: true
+
+- name: Verify service and application storage recovery against the captured baseline
+  ansible.builtin.include_tasks: tasks/k8s-patch-gate.yaml
+  loop: '{{ jb_k8s_cluster_categories | reject("in", jb_k8s_placement_categories) | list }}'
+  loop_control:
+    loop_var: jb_k8s_gate_category
+  vars:
+    jb_k8s_gate_phase: after
+    jb_k8s_gate_node: '{{ inventory_hostname }}'
+    jb_k8s_gate_baseline: '{{ jb_cleanup_baseline_path }}'
+
+- name: Exercise RBD provision, remount, DNS and snapshot recovery on the worker
+  become: true
+  delegate_to: '{{ jb_drain_host }}'
+  ansible.builtin.script:
+    cmd: "{{ (playbook_dir ~ '/../scripts/kubernetes-patch-gate.py') | quote }} canary --node {{ inventory_hostname | quote }}"
+    executable: /usr/bin/python3
+  changed_when: true
+  register: jb_cleanup_rbd_result
+
+- name: Report storage recovery result
+  ansible.builtin.debug:
+    var: jb_cleanup_rbd_result.stdout_lines
+
+- name: Verify recovery again after the disposable storage test
+  ansible.builtin.include_tasks: tasks/k8s-patch-gate.yaml
+  loop: '{{ jb_k8s_cluster_categories | reject("in", jb_k8s_placement_categories) | list }}'
+  loop_control:
+    loop_var: jb_k8s_gate_category
+  vars:
+    jb_k8s_gate_phase: after
+    jb_k8s_gate_node: '{{ inventory_hostname }}'
+    jb_k8s_gate_baseline: '{{ jb_cleanup_baseline_path }}'
+
+- name: Run the reviewed affected workload recovery checks
+  delegate_to: localhost
+  ansible.builtin.command:
+    argv: '{{ ["kubectl", "--context", jb_cleanup_controller_context] + item }}'
+  loop: '{{ jb_cleanup_post_checks | default([]) }}'
+  changed_when: false
+  register: jb_cleanup_workload_checks
+
+- name: Recheck reviewed application data access after recovery
+  delegate_to: localhost
+  ansible.builtin.command:
+    argv: '{{ ["kubectl", "--context", jb_cleanup_controller_context] + item }}'
+  loop: '{{ jb_cleanup_data_checks | default([]) }}'
+  changed_when: false
+  register: jb_cleanup_data_recovered
+
+- name: Report individual application data-access results before and after cleanup
+  ansible.builtin.debug:
+    msg:
+      baseline: >-
+        {{ (jb_cleanup_data_baseline.results | map(attribute='stdout_lines') | list)
+           if jb_cleanup_data_baseline is defined else 'See the original cleanup application-data baseline output' }}
+      recovered: '{{ jb_cleanup_data_recovered.results | map(attribute="stdout_lines") | list }}'
+
+- name: Report individual workload recovery evidence
+  ansible.builtin.debug:
+    var: jb_cleanup_workload_checks.results
+
+- name: Record completion of all placement and application recovery checks
+  ansible.builtin.set_fact:
+    jb_cleanup_recovery_completed: true

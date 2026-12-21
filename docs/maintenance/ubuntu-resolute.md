@@ -87,6 +87,18 @@ uv run ansible-playbook -i cluster.yaml playbooks/recover-ubuntu-cleanup-runtime
 
 Retain the cordon pending reviewed cluster, service and storage recovery. A missing recovery marker, interrupted connection or unexpected checksum is triaged against the captured evidence and off-host recovery path.
 
+If native GC and restoration of the original configuration were successful but the worker remains cordoned, resume placement and recovery using the original baseline path (printed by `Report the recovery baseline location` on the management host) and the original configuration SHA-256. This also handles a previous cleanup run whose free-space condition skipped the post-GC recovery tasks. After Joel reviews and approves the resumed operation under the relevant worker issue, run:
+
+```sh
+uv run ansible-playbook -i cluster.yaml playbooks/resume-ubuntu-cleanup-recovery.yaml \
+  --limit k8s-worker1 -e @playbooks/vars/ubuntu-cleanup-worker1.yaml \
+  -e 'jb_cleanup_baseline_path=REPLACE_WITH_ORIGINAL_BASELINE_PATH' \
+  -e 'jb_gc_expected_checksum=REPLACE_WITH_REPORTED_ORIGINAL_SHA256' \
+  -e jb_maintenance_approval=https://github.com/jhbutler-net/BareMetalK8s/issues/409
+```
+
+The resume verifies the saved workload/PVC identities, restored configuration checksum, absence of an outstanding recovery copy, running services and exact worker/context. It performs the remaining ordinary scheduling, storage and application-data recovery checks without another drain or garbage collection. Compare the application-data query with the original cleanup baseline output. A failed recovery retains the cordon and reports the failed stage. Verify current free space, Ready and restored scheduling before proceeding to the next worker.
+
 The stable-source playbook inspects the two exact files written by the repository's Noble proposed workflow and their current APT origins. It accepts only matching contents, makes private checksum-verified backups and disables just those copies, refreshes signed APT indexes without installing packages, then requires no active Noble proposed origin. The owner approves the exact nine-host scope under #411; application is serial and stops at the first failed host.
 
 ```sh

@@ -1,0 +1,47 @@
+---
+- name: Discover the owner terminal's current Kubernetes context when none is provided
+  delegate_to: localhost
+  ansible.builtin.command: kubectl config current-context
+  changed_when: false
+  register: jb_cleanup_local_context
+  when: jb_cleanup_controller_context | default('') | length == 0
+
+- name: Record the selected owner context for identity and authorization verification
+  ansible.builtin.set_fact:
+    jb_cleanup_controller_context: '{{ jb_cleanup_local_context.stdout }}'
+  when: jb_cleanup_local_context is not skipped and jb_cleanup_local_context.stdout is defined
+
+- name: Require a nonempty selected owner context
+  ansible.builtin.assert:
+    that: jb_cleanup_controller_context | default('') | length > 0
+
+- name: Read target UID from the management node
+  become: true
+  delegate_to: '{{ jb_drain_host }}'
+  ansible.builtin.command: kubectl --kubeconfig=/etc/kubernetes/admin.conf get node {{ inventory_hostname }} -o jsonpath={.metadata.uid}
+  changed_when: false
+  register: jb_cleanup_master_uid
+
+- name: Read target UID from the reviewed owner admin context
+  delegate_to: localhost
+  ansible.builtin.command: >-
+    kubectl --context {{ jb_cleanup_controller_context | quote }} get node {{ inventory_hostname }} -o jsonpath={.metadata.uid}
+  changed_when: false
+  register: jb_cleanup_owner_uid
+
+- name: Confirm both contexts identify the same target
+  ansible.builtin.assert:
+    that:
+      - jb_cleanup_master_uid.stdout | length > 0
+      - jb_cleanup_master_uid.stdout == jb_cleanup_owner_uid.stdout
+
+- name: Verify owner admin context can patch the target
+  delegate_to: localhost
+  ansible.builtin.command: kubectl --context {{ jb_cleanup_controller_context | quote }} auth can-i patch nodes/{{ inventory_hostname }}
+  changed_when: false
+
+- name: Verify owner admin context can evict pods during the drain
+  delegate_to: localhost
+  ansible.builtin.command: kubectl --context {{ jb_cleanup_controller_context | quote }} auth can-i create pods --subresource=eviction --all-namespaces
+  changed_when: false
+  when: jb_cleanup_context_needs_eviction | bool

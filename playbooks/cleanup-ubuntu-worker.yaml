@@ -42,28 +42,17 @@
         (jb_cleanup_free_bytes | default(jb_cleanup_space_before.stdout_lines[1].split()[-1]) | int)
         < jb_cleanup_min_free_bytes | int
 
+    - name: Record the native cleanup decision before it changes free space
+      ansible.builtin.set_fact:
+        jb_cleanup_needs_gc: '{{ jb_cleanup_apply | bool and (jb_cleanup_free_bytes | default(0) | int < jb_cleanup_min_free_bytes | int) }}'
+
     - name: Reclaim additional headroom automatically through native kubelet garbage collection when needed
-      when:
-        - jb_cleanup_apply | bool
-        - jb_cleanup_free_bytes | int < jb_cleanup_min_free_bytes | int
+      when: jb_cleanup_needs_gc | bool
       block:
-        - name: Discover the owner terminal's current Kubernetes context when none is provided
-          delegate_to: localhost
-          ansible.builtin.command: kubectl config current-context
-          changed_when: false
-          register: jb_cleanup_local_context
-          when: jb_cleanup_gc_approval | length > 0 and jb_cleanup_controller_context | default('') | length == 0
-
-        - name: Record the selected owner context for identity and authorization verification
-          ansible.builtin.set_fact:
-            jb_cleanup_controller_context: '{{ jb_cleanup_local_context.stdout }}'
-          when: jb_cleanup_local_context is not skipped and jb_cleanup_local_context.stdout is defined
-
         - name: Require approval of the additional disruptive maintenance scope
           ansible.builtin.assert:
             that:
               - jb_cleanup_gc_approval | length > 0
-              - jb_cleanup_controller_context | default('') | length > 0
               - jb_cleanup_verified_restore | default('') | length > 0
               - jb_cleanup_accepted_downtime is defined
               - jb_cleanup_accepted_emptydir is defined
@@ -72,6 +61,11 @@
               Online cleanup left {{ jb_cleanup_free_bytes | int }} bytes; target is {{ jb_cleanup_min_free_bytes | int }}.
               Run the same playbook with the reviewed native GC drain/recovery policy and approval, or resolve the root capacity blocker separately.
               No node disruption was attempted.
+
+        - name: Verify the maintenance owner Kubernetes context and target identity
+          ansible.builtin.include_tasks: tasks/ubuntu-cleanup-owner-context.yaml
+          vars:
+            jb_cleanup_context_needs_eviction: true
 
         - name: Verify native cleanup can reclaim the affected filesystem before disrupting workloads
           ansible.builtin.assert:
@@ -114,19 +108,23 @@
             prefix: ubuntu-cleanup-baseline-
           register: jb_cleanup_baseline_dir
 
+        - name: Record the saved workload and PVC baseline path
+          ansible.builtin.set_fact:
+            jb_cleanup_baseline_path: '{{ jb_cleanup_baseline_dir.path }}/baseline.json'
+
         - name: Capture baseline using the existing cluster gate
           become: true
           delegate_to: '{{ jb_drain_host }}'
           ansible.builtin.script:
             cmd: >-
               {{ (playbook_dir ~ '/../scripts/kubernetes-patch-gate.py') | quote }} capture --config {{ jb_k8s_gate_config | to_json | quote }}
-              --baseline {{ (jb_cleanup_baseline_dir.path ~ '/baseline.json') | quote }}
+              --baseline {{ jb_cleanup_baseline_path | quote }}
             executable: /usr/bin/python3
           changed_when: true
 
         - name: Report the recovery baseline location
           ansible.builtin.debug:
-            msg: '{{ jb_drain_host }}:{{ jb_cleanup_baseline_dir.path }}/baseline.json'
+            msg: '{{ jb_drain_host }}:{{ jb_cleanup_baseline_path }}'
 
         - name: Recheck cluster health, workload availability, capacity, backup and Ceph safe-to-stop
           ansible.builtin.include_tasks: tasks/k8s-patch-gate.yaml
@@ -136,35 +134,7 @@
           vars:
             jb_k8s_gate_phase: before
             jb_k8s_gate_node: '{{ inventory_hostname }}'
-            jb_k8s_gate_baseline: '{{ jb_cleanup_baseline_dir.path }}/baseline.json'
-
-        - name: Read target UID from the management node
-          become: true
-          delegate_to: '{{ jb_drain_host }}'
-          ansible.builtin.command: kubectl --kubeconfig=/etc/kubernetes/admin.conf get node {{ inventory_hostname }} -o jsonpath={.metadata.uid}
-          changed_when: false
-          register: jb_cleanup_master_uid
-
-        - name: Read target UID from the reviewed owner admin context
-          delegate_to: localhost
-          ansible.builtin.command: >-
-            kubectl --context {{ jb_cleanup_controller_context | quote }} get node {{ inventory_hostname }} -o jsonpath={.metadata.uid}
-          changed_when: false
-          register: jb_cleanup_owner_uid
-
-        - name: Confirm both contexts identify the same target
-          ansible.builtin.assert:
-            that:
-              - jb_cleanup_master_uid.stdout | length > 0
-              - jb_cleanup_master_uid.stdout == jb_cleanup_owner_uid.stdout
-
-        - name: Verify owner admin context can evict pods and patch the target
-          delegate_to: localhost
-          ansible.builtin.command: kubectl --context {{ jb_cleanup_controller_context | quote }} auth can-i {{ item }}
-          loop:
-            - create pods --subresource=eviction --all-namespaces
-            - patch nodes/{{ inventory_hostname }}
-          changed_when: false
+            jb_k8s_gate_baseline: '{{ jb_cleanup_baseline_path }}'
 
         - name: Capture reviewed application data-access probe results before disruption
           delegate_to: localhost
@@ -277,76 +247,8 @@
               vars:
                 jb_maintenance_approval: '{{ jb_cleanup_gc_approval }}'
 
-            - name: Wait for Ready after kubelet configuration was restored
-              delegate_to: localhost
-              ansible.builtin.command: >-
-                kubectl --context {{ jb_cleanup_controller_context | quote }} wait
-                --for=condition=Ready node/{{ inventory_hostname }} --timeout=10m
-              changed_when: false
-
-            - name: Return recovered worker to scheduling
-              delegate_to: localhost
-              ansible.builtin.command: kubectl --context {{ jb_cleanup_controller_context | quote }} uncordon {{ inventory_hostname }}
-              changed_when: true
-
-            - name: Verify service and application storage recovery against the captured baseline
-              ansible.builtin.include_tasks: tasks/k8s-patch-gate.yaml
-              loop: '{{ jb_k8s_cluster_categories | reject("in", jb_k8s_placement_categories) | list }}'
-              loop_control:
-                loop_var: jb_k8s_gate_category
-              vars:
-                jb_k8s_gate_phase: after
-                jb_k8s_gate_node: '{{ inventory_hostname }}'
-                jb_k8s_gate_baseline: '{{ jb_cleanup_baseline_dir.path }}/baseline.json'
-
-            - name: Exercise RBD provision, remount, DNS and snapshot recovery on the worker
-              become: true
-              delegate_to: '{{ jb_drain_host }}'
-              ansible.builtin.script:
-                cmd: "{{ (playbook_dir ~ '/../scripts/kubernetes-patch-gate.py') | quote }} canary --node {{ inventory_hostname | quote }}"
-                executable: /usr/bin/python3
-              changed_when: true
-              register: jb_cleanup_rbd_result
-
-            - name: Report storage recovery result
-              ansible.builtin.debug:
-                var: jb_cleanup_rbd_result.stdout_lines
-
-            - name: Verify recovery again after the disposable storage test
-              ansible.builtin.include_tasks: tasks/k8s-patch-gate.yaml
-              loop: '{{ jb_k8s_cluster_categories | reject("in", jb_k8s_placement_categories) | list }}'
-              loop_control:
-                loop_var: jb_k8s_gate_category
-              vars:
-                jb_k8s_gate_phase: after
-                jb_k8s_gate_node: '{{ inventory_hostname }}'
-                jb_k8s_gate_baseline: '{{ jb_cleanup_baseline_dir.path }}/baseline.json'
-
-            - name: Run the reviewed affected workload recovery checks
-              delegate_to: localhost
-              ansible.builtin.command:
-                argv: '{{ ["kubectl", "--context", jb_cleanup_controller_context] + item }}'
-              loop: '{{ jb_cleanup_post_checks | default([]) }}'
-              changed_when: false
-              register: jb_cleanup_workload_checks
-
-            - name: Recheck reviewed application data access after recovery
-              delegate_to: localhost
-              ansible.builtin.command:
-                argv: '{{ ["kubectl", "--context", jb_cleanup_controller_context] + item }}'
-              loop: '{{ jb_cleanup_data_checks | default([]) }}'
-              changed_when: false
-              register: jb_cleanup_data_recovered
-
-            - name: Report individual application data-access results before and after cleanup
-              ansible.builtin.debug:
-                msg:
-                  baseline: '{{ jb_cleanup_data_baseline.results | map(attribute="stdout_lines") | list }}'
-                  recovered: '{{ jb_cleanup_data_recovered.results | map(attribute="stdout_lines") | list }}'
-
-            - name: Report individual workload recovery evidence
-              ansible.builtin.debug:
-                var: jb_cleanup_workload_checks.results
+            - name: Return worker to scheduling and complete storage and workload recovery
+              ansible.builtin.include_tasks: tasks/ubuntu-cleanup-placement-recovery.yaml
           rescue:
             - name: Isolate the worker after a failed disruptive stage
               delegate_to: localhost
@@ -358,7 +260,27 @@
                 msg: >-
                   {{ inventory_hostname }} remains cordoned after {{ ansible_failed_task.name }}.
                   Failure: {{ ansible_failed_result.msg | default(ansible_failed_result) }}.
-                  Baseline: {{ jb_cleanup_baseline_dir.path }}/baseline.json.
+                  Baseline: {{ jb_cleanup_baseline_path }}.
+
+    - name: Verify the joined worker is Ready and schedulable before reporting cleanup success
+      become: true
+      delegate_to: '{{ jb_drain_host }}'
+      ansible.builtin.command: kubectl --kubeconfig=/etc/kubernetes/admin.conf get node {{ inventory_hostname }} -o json
+      changed_when: false
+      register: jb_cleanup_final_node
+      when: jb_cleanup_apply | bool
+
+    - name: Require recovered worker scheduling before release handoff
+      ansible.builtin.assert:
+        that:
+          - not (jb_cleanup_final_node.stdout | from_json).spec.unschedulable | default(false)
+          - >-
+            (jb_cleanup_final_node.stdout | from_json).status.conditions | selectattr('type', 'equalto', 'Ready')
+            | selectattr('status', 'equalto', 'True') | list | length == 1
+        fail_msg: >-
+          {{ inventory_hostname }} is not Ready and schedulable. If native GC completed while cordoned,
+          use resume-ubuntu-cleanup-recovery.yaml with the original baseline and kubelet checksum.
+      when: jb_cleanup_apply | bool
 
     - name: Require release headroom after cleanup and any approved GC
       ansible.builtin.assert:
@@ -366,7 +288,9 @@
         that:
           - jb_cleanup_free_bytes | int >= jb_cleanup_min_free_bytes | int
           - not jb_cleanup_gc_incomplete | default(false) | bool
+          - not jb_cleanup_needs_gc | bool or jb_cleanup_recovery_completed | default(false) | bool
         fail_msg: >-
           Cleanup completed with {{ jb_cleanup_free_bytes }} bytes free (minimum {{ jb_cleanup_min_free_bytes }}).
-          The release remains blocked. Review the before/after cleanup evidence and consider an approved storage expansion.
+          Recovery completed: {{ jb_cleanup_recovery_completed | default(false) }}.
+          The release remains blocked until the capacity and recovery gates pass.
       when: jb_cleanup_apply | bool
