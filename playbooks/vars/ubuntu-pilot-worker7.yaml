@@ -1,0 +1,110 @@
+---
+# AMD64 pilot #387. Owner-approved placement and temporary-data scope after ARM64 recovery.
+jb_maintenance_host: k8s-worker7
+jb_pilot_architecture: x86_64
+jb_pilot_recovery_path: Physical or remote console, accepted OS reimage/reprovision preserving the Ceph OSD disks and identity.
+jb_worker_noble_containerd: 2.4.2-3~ubuntu.24.04~noble
+jb_pilot_resolute_containerd_package: 2.4.2-1~ubuntu.26.04~resolute
+jb_worker_gvisor_package: '20261102.0'
+jb_worker_gvisor_was_held: false
+jb_containerd_config_sha256: 01239ed4d791aaebe370189a9e9a2cd6f54cf4abe8ef342265e902abf1bb67af
+jb_kubernetes_keyring: /etc/apt/keyrings/k8s.asc
+jb_joined_keyring_sha256:
+  /etc/apt/keyrings/containerd.asc: 1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570
+  /etc/apt/keyrings/k8s.asc: 7627818cf7bae52f9008c93e8b1f961f53dea11d40891778de216fb1b43be54d
+  /etc/apt/keyrings/gvisor.asc: 757d2ebdf00cdc5661f88443e2bea848d3e2ded0780cbcd2d811be05e0c1d5dd
+jb_cleanup_accepted_downtime:
+  - argocd/Deployment/argocd-applicationset-controller
+  - codex-triage-bridge/Deployment/codex-triage-bridge
+  - external-secrets/Deployment/external-secrets
+  - gateway/Deployment/routing-test
+  - hermes-playground/Deployment/emdash
+  - kube-system/Deployment/hubble-relay
+  - kube-system/Deployment/hubble-ui
+  - matomo/Deployment/matomo
+  - monitoring/Deployment/grafana-mcp-streamable-http
+  - monitoring/StatefulSet/alertmanager-prometheus-kube-kube-prome-alertmanager
+  - monitoring/StatefulSet/loki-chunks-cache
+  - playground-iv/Deployment/chat-agent
+  - postgres/Cluster/postgres-grafana
+  - rook-ceph/Deployment/ceph-csi-controller-manager
+  - rook-ceph/Deployment/rook-ceph-crashcollector-k8s-worker7
+  - rook-ceph/Deployment/rook-ceph-exporter-k8s-worker7
+  - rook-ceph/Deployment/rook-ceph-mgr-a
+  - rook-ceph/Deployment/rook-ceph-operator
+  - rook-ceph/Deployment/rook-ceph-osd-1
+  - rook-ceph/Deployment/rook-ceph-tools
+  - tinydev-auth/Deployment/oauth-provider
+# Includes distributed cloudflared/CSI controllers with pod-local scratch.
+jb_cleanup_accepted_emptydir:
+  - argocd/Deployment/argocd-applicationset-controller
+  - codex-triage-bridge/Deployment/codex-triage-bridge
+  - gateway/Deployment/cloudflared-tinydev
+  - kube-system/Deployment/hubble-relay
+  - kube-system/Deployment/hubble-ui
+  - matomo/Deployment/matomo
+  - monitoring/StatefulSet/alertmanager-prometheus-kube-kube-prome-alertmanager
+  - postgres/Cluster/postgres-grafana
+  - rook-ceph/Deployment/rook-ceph-mgr-a
+  - rook-ceph/Deployment/rook-ceph-operator
+  - rook-ceph/Deployment/rook-ceph-tools
+  - rook-ceph/Deployment/rook-ceph.cephfs.csi.ceph.com-ctrlplugin
+  - rook-ceph/Deployment/rook-ceph.rbd.csi.ceph.com-ctrlplugin
+  - tinydev-auth/Deployment/oauth-provider
+jb_cleanup_accepted_emptydir_volumes:
+  - alertmanager-prometheus-kube-kube-prome-alertmanager-db
+  - auth-state
+  - ceph-config
+  - ceph-daemon-data
+  - config-out
+  - default-config-dir
+  - gpg-keyring
+  - keys-tmp-dir
+  - matomo-data
+  - rook-config
+  - scratch-data
+  - shm
+  - socket-dir
+  - tmp
+  - tmp-dir
+  - tmp-volume
+  - workspace
+jb_cleanup_accepted_ceph_warnings:
+  - AUTH_INSECURE_CLIENT_KEY_TYPE
+  - AUTH_INSECURE_KEYS_ALLOWED
+  - AUTH_INSECURE_KEYS_CREATABLE
+jb_cleanup_verified_restore: k8s-patch-restore-4a58baa4cc
+# Read-only application probes verified from the management node before the pilot.
+jb_cleanup_service_probes:
+  - [curl, --fail, --silent, --show-error, --max-time, '20', --resolve,
+     'matomo.jhbutler.info:443:192.168.86.1', --output, /dev/null, 'https://matomo.jhbutler.info/index.php?module=Login']
+  - [curl, --fail, --silent, --show-error, --max-time, '20', --resolve,
+     'grafana.jhbutler.info:443:192.168.86.1', 'https://grafana.jhbutler.info/api/health']
+  - [curl, --fail, --silent, --show-error, --max-time, '20', --resolve,
+     'auth.tinydev.build:443:192.168.86.3', 'https://auth.tinydev.build/.well-known/openid-configuration']
+# Cluster-wide controller readiness, CNPG read/write, ESO, networking and storage
+# are already mandatory. Retain explicit rollout output for affected services.
+jb_cleanup_post_checks:
+  - ['-n', 'argocd', 'rollout', 'status', 'deployment/argocd-applicationset-controller', '--timeout=5m']
+  - ['-n', 'codex-triage-bridge', 'rollout', 'status', 'deployment/codex-triage-bridge', '--timeout=5m']
+  - ['-n', 'external-secrets', 'rollout', 'status', 'deployment/external-secrets', '--timeout=5m']
+  - ['-n', 'gateway', 'rollout', 'status', 'deployment/cloudflared-tinydev', '--timeout=5m']
+  - ['-n', 'gateway', 'rollout', 'status', 'deployment/routing-test', '--timeout=5m']
+  - ['-n', 'hermes-playground', 'rollout', 'status', 'deployment/emdash', '--timeout=5m']
+  - ['-n', 'kube-system', 'rollout', 'status', 'deployment/hubble-relay', '--timeout=5m']
+  - ['-n', 'kube-system', 'rollout', 'status', 'deployment/hubble-ui', '--timeout=5m']
+  - ['-n', 'matomo', 'rollout', 'status', 'deployment/matomo', '--timeout=5m']
+  - ['-n', 'monitoring', 'rollout', 'status', 'deployment/grafana-mcp-streamable-http', '--timeout=5m']
+  - ['-n', 'monitoring', 'rollout', 'status', 'statefulset/alertmanager-prometheus-kube-kube-prome-alertmanager', '--timeout=5m']
+  - ['-n', 'monitoring', 'rollout', 'status', 'statefulset/loki-chunks-cache', '--timeout=5m']
+  - ['-n', 'playground-iv', 'rollout', 'status', 'deployment/chat-agent', '--timeout=5m']
+  - ['-n', 'rook-ceph', 'rollout', 'status', 'deployment/ceph-csi-controller-manager', '--timeout=5m']
+  - ['-n', 'rook-ceph', 'rollout', 'status', 'deployment/rook-ceph-crashcollector-k8s-worker7', '--timeout=5m']
+  - ['-n', 'rook-ceph', 'rollout', 'status', 'deployment/rook-ceph-exporter-k8s-worker7', '--timeout=5m']
+  - ['-n', 'rook-ceph', 'rollout', 'status', 'deployment/rook-ceph-mgr-a', '--timeout=5m']
+  - ['-n', 'rook-ceph', 'rollout', 'status', 'deployment/rook-ceph-operator', '--timeout=5m']
+  - ['-n', 'rook-ceph', 'rollout', 'status', 'deployment/rook-ceph-osd-1', '--timeout=5m']
+  - ['-n', 'rook-ceph', 'rollout', 'status', 'deployment/rook-ceph-tools', '--timeout=5m']
+  - ['-n', 'rook-ceph', 'rollout', 'status', 'deployment/rook-ceph.cephfs.csi.ceph.com-ctrlplugin', '--timeout=5m']
+  - ['-n', 'rook-ceph', 'rollout', 'status', 'deployment/rook-ceph.rbd.csi.ceph.com-ctrlplugin', '--timeout=5m']
+  - ['-n', 'tinydev-auth', 'rollout', 'status', 'deployment/oauth-provider', '--timeout=5m']
