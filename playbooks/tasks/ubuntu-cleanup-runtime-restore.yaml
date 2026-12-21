@@ -1,0 +1,55 @@
+---
+- name: Read the saved kubelet configuration and verify its reviewed checksum
+  become: true
+  ansible.builtin.stat:
+    path: /var/lib/kubelet/config.yaml.tinydev-ubuntu-gc-original
+    checksum_algorithm: sha256
+    follow: false
+  register: jb_gc_backup_stat
+  failed_when: >-
+    not jb_gc_backup_stat.stat.exists or not jb_gc_backup_stat.stat.isreg or
+    jb_gc_backup_stat.stat.checksum != jb_gc_expected_checksum
+
+- name: Restore the exact original kubelet configuration and file permissions
+  become: true
+  ansible.builtin.copy:
+    remote_src: true
+    src: /var/lib/kubelet/config.yaml.tinydev-ubuntu-gc-original
+    dest: /var/lib/kubelet/config.yaml
+    mode: '{{ jb_gc_backup_stat.stat.mode }}'
+    owner: '{{ jb_gc_backup_stat.stat.uid }}'
+    group: '{{ jb_gc_backup_stat.stat.gid }}'
+
+- name: Verify the restored kubelet configuration checksum
+  become: true
+  ansible.builtin.stat:
+    path: /var/lib/kubelet/config.yaml
+    checksum_algorithm: sha256
+  register: jb_gc_restored_stat
+  failed_when: jb_gc_restored_stat.stat.checksum != jb_gc_expected_checksum
+
+- name: Restart kubelet with its original reviewed policy
+  become: true
+  ansible.builtin.systemd_service:
+    name: kubelet
+    state: restarted
+
+- name: Check the service is running with the restored policy
+  ansible.builtin.service_facts:
+
+- name: Require kubelet service recovery before retiring the saved configuration
+  ansible.builtin.assert:
+    that: ansible_facts.services['kubelet.service'].state == 'running'
+    fail_msg: The original config was restored but kubelet did not recover. Retain the saved configuration for triage.
+
+- name: Report restored kubelet configuration
+  ansible.builtin.debug:
+    msg:
+      kubelet_state: '{{ ansible_facts.services["kubelet.service"].state }}'
+      restored_sha256: '{{ jb_gc_restored_stat.stat.checksum }}'
+
+- name: Remove temporary recovery copy after successful restoration
+  become: true
+  ansible.builtin.file:
+    path: /var/lib/kubelet/config.yaml.tinydev-ubuntu-gc-original
+    state: absent

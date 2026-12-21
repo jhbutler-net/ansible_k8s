@@ -1,0 +1,19 @@
+---
+jb_dpkg_arch: "{{ 'arm64' if ansible_facts['architecture'] == 'aarch64' else 'amd64' }}"
+jb_ubuntu_proposed_mirror: "{{ 'https://archive.ubuntu.com/ubuntu' if jb_dpkg_arch == 'amd64' else 'https://ports.ubuntu.com/ubuntu-ports' }}"
+jb_ubuntu_proposed_source: >-
+  deb [arch={{ jb_dpkg_arch }} signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg]
+  {{ jb_ubuntu_proposed_mirror }} noble-proposed main restricted
+jb_ubuntu_proposed_preferences: |
+  Package: linux-*
+  Pin: release o=Ubuntu,a=noble-proposed
+  Pin-Priority: 990
+
+  Package: *
+  Pin: release o=Ubuntu,a=noble-proposed
+  Pin-Priority: -1
+jb_ubuntu_proposed_files:
+  - path: /etc/apt/sources.list.d/jb-ubuntu-proposed.list
+    expected: '{{ jb_ubuntu_proposed_source }}'
+  - path: /etc/apt/preferences.d/jb-ubuntu-proposed
+    expected: '{{ jb_ubuntu_proposed_preferences | trim }}'

@@ -1,0 +1,67 @@
+---
+- name: Read current runtime and root filesystem capacity
+  ansible.builtin.command: df -B1 --output=source,size,avail / /var/lib/containerd
+  changed_when: false
+  register: jb_gc_space_before
+
+- name: Determine whether native image GC can reclaim root filesystem space
+  ansible.builtin.set_fact:
+    jb_gc_can_reclaim_root: >-
+      {{ jb_gc_space_before.stdout_lines[1].split()[0] == jb_gc_space_before.stdout_lines[2].split()[0]
+         and jb_gc_space_before.stdout_lines[1].split()[1] | int > jb_cleanup_min_free_bytes | int }}
+
+- name: Compute temporary kubelet image garbage collection thresholds from the root target
+  ansible.builtin.set_fact:
+    jb_gc_low_percent: >-
+      {{ [0, (((jb_gc_space_before.stdout_lines[1].split()[1] | int) - (jb_cleanup_min_free_bytes | int)) * 100)
+         // (jb_gc_space_before.stdout_lines[1].split()[1] | int)] | max }}
+
+- name: Read the original kubelet configuration and retain exact content for restoration
+  become: true
+  ansible.builtin.slurp:
+    src: /var/lib/kubelet/config.yaml
+  register: jb_gc_original_config
+
+- name: Record original kubelet configuration checksum
+  become: true
+  ansible.builtin.stat:
+    path: /var/lib/kubelet/config.yaml
+    checksum_algorithm: sha256
+  register: jb_gc_original_stat
+
+- name: Check for a recovery copy from any interrupted native cleanup
+  become: true
+  ansible.builtin.stat:
+    path: /var/lib/kubelet/config.yaml.tinydev-ubuntu-gc-original
+    checksum_algorithm: sha256
+    follow: false
+  register: jb_gc_previous_backup
+
+- name: Report temporary GC policy and existing settings
+  ansible.builtin.debug:
+    msg:
+      root_and_runtime: '{{ jb_gc_space_before.stdout_lines }}'
+      runtime_gc_can_reclaim_root: '{{ jb_gc_can_reclaim_root }}'
+      original_config_sha256: '{{ jb_gc_original_stat.stat.checksum }}'
+      recovery_copy_exists: '{{ jb_gc_previous_backup.stat.exists }}'
+      recovery_copy_sha256: '{{ jb_gc_previous_backup.stat.checksum | default("absent") }}'
+      recovery_copy_path: /var/lib/kubelet/config.yaml.tinydev-ubuntu-gc-original
+      original_high_threshold: '{{ (jb_gc_original_config.content | b64decode | from_yaml).imageGCHighThresholdPercent | default(85) }}'
+      original_low_threshold: '{{ (jb_gc_original_config.content | b64decode | from_yaml).imageGCLowThresholdPercent | default(80) }}'
+      temporary_high_threshold: '{{ jb_gc_low_percent | int + 1 }}'
+      temporary_low_threshold: '{{ jb_gc_low_percent }}'
+
+- name: Count current cached images and exited containers before GC
+  become: true
+  ansible.builtin.command: 'crictl --runtime-endpoint unix:///run/containerd/containerd.sock {{ item }}'
+  loop: ['images -q', 'ps -a -o json']
+  changed_when: false
+  register: jb_gc_objects_before
+
+- name: Report currently cached images and exited containers
+  ansible.builtin.debug:
+    msg:
+      cached_images: '{{ jb_gc_objects_before.results[0].stdout_lines | length }}'
+      exited_containers: >-
+        {{ (jb_gc_objects_before.results[1].stdout | from_json).containers | selectattr('state', 'equalto', 'CONTAINER_EXITED') | list | length }}
+      cleanup_method: Kubelet-native garbage collection on the drained worker, retaining all referenced and pinned images.

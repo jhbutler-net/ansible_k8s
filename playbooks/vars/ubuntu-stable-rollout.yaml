@@ -1,0 +1,12 @@
+---
+# Exact current TinyDev maintenance scope; Joel reviews #411 before apply.
+jb_stable_approved_hosts:
+  - k8s-master-amd
+  - k8s-worker1
+  - k8s-worker2
+  - k8s-worker3
+  - k8s-worker4
+  - k8s-worker5
+  - k8s-worker6
+  - k8s-worker7
+  - k8s-worker8

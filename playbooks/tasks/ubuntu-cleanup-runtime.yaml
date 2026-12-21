@@ -1,0 +1,123 @@
+---
+- name: Verify selected worker is still cordoned and drained before native GC
+  ansible.builtin.include_tasks: maintenance-target.yaml
+  vars:
+    jb_maintenance_mode: apply
+
+- name: Reassess the native GC plan after draining and before modifying kubelet
+  ansible.builtin.include_tasks: ubuntu-cleanup-runtime-plan.yaml
+
+- name: Require runtime data on root and enough total filesystem capacity for the target
+  ansible.builtin.assert:
+    that:
+      - jb_gc_can_reclaim_root | bool
+      - jb_gc_original_stat.stat.isreg
+      - not jb_gc_previous_backup.stat.exists
+    fail_msg: >-
+      Native cleanup requires storage on root, capacity for the target, and no unresolved prior recovery copy.
+      Review the GC plan (including the saved checksum), and use the recovery playbook if an interrupted run left a copy.
+
+- name: Preserve an exact on-host recovery copy before changing kubelet
+  become: true
+  ansible.builtin.copy:
+    remote_src: true
+    src: /var/lib/kubelet/config.yaml
+    dest: /var/lib/kubelet/config.yaml.tinydev-ubuntu-gc-original
+    mode: '{{ jb_gc_original_stat.stat.mode }}'
+    owner: '{{ jb_gc_original_stat.stat.uid }}'
+    group: '{{ jb_gc_original_stat.stat.gid }}'
+    force: false
+
+- name: Verify the saved config matches the original before changing kubelet
+  become: true
+  ansible.builtin.stat:
+    path: /var/lib/kubelet/config.yaml.tinydev-ubuntu-gc-original
+    checksum_algorithm: sha256
+    follow: false
+  register: jb_gc_saved_config
+  failed_when: >-
+    not jb_gc_saved_config.stat.isreg or
+    jb_gc_saved_config.stat.checksum != jb_gc_original_stat.stat.checksum
+
+- name: Run bounded kubelet-native image garbage collection on the drained worker
+  block:
+    - name: Temporarily adjust only kubelet image GC thresholds
+      become: true
+      ansible.builtin.lineinfile:
+        path: /var/lib/kubelet/config.yaml
+        regexp: '^{{ item.key }}:'
+        line: '{{ item.key }}: {{ item.value }}'
+      loop:
+        - key: imageGCHighThresholdPercent
+          value: '{{ jb_gc_low_percent | int + 1 }}'
+        - key: imageGCLowThresholdPercent
+          value: '{{ jb_gc_low_percent }}'
+
+    - name: Restart the drained worker kubelet to apply the temporary GC policy
+      become: true
+      ansible.builtin.systemd_service:
+        name: kubelet
+        state: restarted
+
+    - name: Wait up to twelve minutes for native image and container garbage collection to reach the target
+      ansible.builtin.command: df -B1 --output=source,size,avail /
+      register: jb_gc_progress
+      changed_when: false
+      until: jb_gc_progress.stdout_lines[1].split()[-1] | int >= jb_cleanup_min_free_bytes | int
+      retries: 24
+      delay: 30
+  rescue:
+    - name: Report the failed GC stage before restoring kubelet configuration
+      ansible.builtin.debug:
+        msg:
+          failed_task: '{{ ansible_failed_task.name }}'
+          failure: '{{ ansible_failed_result.msg | default(ansible_failed_result) }}'
+          last_root_space: '{{ jb_gc_progress.stdout_lines | default([]) }}'
+    - name: Record that native GC could not reach the target or complete normally
+      ansible.builtin.set_fact:
+        jb_cleanup_gc_incomplete: true
+  always:
+    - name: Restore the backed-up policy even if garbage collection fails
+      ansible.builtin.include_tasks: ubuntu-cleanup-runtime-restore.yaml
+      vars:
+        jb_gc_expected_checksum: '{{ jb_gc_original_stat.stat.checksum }}'
+
+- name: Count remaining images and exited containers after native GC
+  become: true
+  ansible.builtin.command: 'crictl --runtime-endpoint unix:///run/containerd/containerd.sock {{ item }}'
+  loop: ['images -q', 'ps -a -o json']
+  changed_when: false
+  register: jb_gc_objects_after
+
+- name: Read kubelet garbage collection log evidence
+  become: true
+  ansible.builtin.command: journalctl -u kubelet --since '-20 min' --no-pager -n 200
+  changed_when: false
+  register: jb_gc_journal
+
+- name: Measure root capacity after native GC
+  ansible.builtin.command: df -B1 --output=source,size,avail /
+  changed_when: false
+  register: jb_gc_space_after
+
+- name: Record remaining root free bytes
+  ansible.builtin.set_fact:
+    jb_cleanup_free_bytes: '{{ jb_gc_space_after.stdout_lines[1].split()[-1] | int }}'
+
+- name: Report the native GC result and actual remaining blocker
+  ansible.builtin.debug:
+    msg:
+      root_before: '{{ jb_gc_space_before.stdout_lines }}'
+      root_after: '{{ jb_gc_space_after.stdout_lines }}'
+      gc_reclaimed_bytes: '{{ jb_cleanup_free_bytes | int - (jb_gc_space_before.stdout_lines[1].split()[-1] | int) }}'
+      cached_images_before: '{{ jb_gc_objects_before.results[0].stdout_lines | length }}'
+      cached_images_after: '{{ jb_gc_objects_after.results[0].stdout_lines | length }}'
+      exited_containers_before: >-
+        {{ (jb_gc_objects_before.results[1].stdout | from_json).containers | selectattr('state', 'equalto', 'CONTAINER_EXITED') | list | length }}
+      exited_containers_after: >-
+        {{ (jb_gc_objects_after.results[1].stdout | from_json).containers | selectattr('state', 'equalto', 'CONTAINER_EXITED') | list | length }}
+      relevant_kubelet_log: '{{ jb_gc_journal.stdout_lines | select("search", "(?i)garbage|imagegc|free.?space|disk pressure") | list }}'
+      temporary_policy_restored: true
+      gc_incomplete: '{{ jb_cleanup_gc_incomplete | default(false) }}'
+      root_free_bytes: '{{ jb_cleanup_free_bytes }}'
+      minimum_root_free_bytes: '{{ jb_cleanup_min_free_bytes }}'

@@ -1,0 +1,160 @@
+---
+- name: Measure root capacity before cleanup
+  ansible.builtin.command: df -B1 --output=source,size,avail / /var/lib/containerd
+  changed_when: false
+  register: jb_cleanup_space_before
+
+- name: Measure downloaded package cache
+  become: true
+  ansible.builtin.command: du -s -B1 /var/cache/apt/archives
+  changed_when: false
+  register: jb_cleanup_cache_before
+
+- name: Measure journal storage before cleanup
+  become: true
+  ansible.builtin.command: journalctl --disk-usage
+  changed_when: false
+  register: jb_cleanup_journal_before
+
+- name: Identify conventional rotated file logs older than the retained period
+  become: true
+  ansible.builtin.find:
+    paths: /var/log
+    recurse: true
+    follow: false
+    file_type: file
+    age: '{{ jb_cleanup_log_days }}d'
+    age_stamp: mtime
+    use_regex: true
+    patterns:
+      - '.*\.[0-9]+(\.(gz|xz|zst|bz2))?$'
+      - '.*-[0-9]{8}(\.(gz|xz|zst|bz2))?$'
+  register: jb_cleanup_old_logs
+
+- name: Exclude kubelet-managed logs and journal files from direct file cleanup
+  ansible.builtin.set_fact:
+    jb_cleanup_log_candidates: >-
+      {{ jb_cleanup_old_logs.files
+         | rejectattr('path', 'match', '^/var/log/(pods|containers|journal)(/|$)') | list }}
+
+- name: Recheck age, file type and open handles on candidate archives without deleting anything
+  become: true
+  ansible.builtin.script:
+    cmd: >-
+      {{ (playbook_dir ~ '/../scripts/inspect-rotated-logs.py') | quote }}
+      --paths {{ jb_cleanup_log_candidates | map(attribute='path') | list | to_json | quote }}
+      --retained-days {{ jb_cleanup_log_days | int }}
+    executable: /usr/bin/python3
+  changed_when: false
+  register: jb_cleanup_inspected_logs
+  failed_when: >-
+    jb_cleanup_inspected_logs.rc != 0 or (jb_cleanup_inspected_logs.stdout | from_json).errors | length > 0
+
+- name: Check for any unresolved kubelet cleanup recovery copy
+  become: true
+  ansible.builtin.stat:
+    path: /var/lib/kubelet/config.yaml.tinydev-ubuntu-gc-original
+    checksum_algorithm: sha256
+    follow: false
+  register: jb_cleanup_recovery_marker
+
+- name: Report planned cleanup, the exact candidates and current capacity
+  ansible.builtin.debug:
+    msg:
+      root_and_runtime_filesystems: '{{ jb_cleanup_space_before.stdout_lines }}'
+      apt_download_cache_bytes: '{{ jb_cleanup_cache_before.stdout.split()[0] | int }}'
+      journal: '{{ jb_cleanup_journal_before.stdout }}'
+      retained_log_days: '{{ jb_cleanup_log_days }}'
+      root_free_bytes: '{{ jb_cleanup_space_before.stdout_lines[1].split()[-1] | int }}'
+      root_deficit_bytes: '{{ [0, (jb_cleanup_min_free_bytes | int) - (jb_cleanup_space_before.stdout_lines[1].split()[-1] | int)] | max }}'
+      archived_file_candidate_bytes: '{{ jb_cleanup_log_candidates | map(attribute="size") | sum }}'
+      eligible_archive_count: '{{ (jb_cleanup_inspected_logs.stdout | from_json).unopened | length }}'
+      eligible_archive_bytes: '{{ (jb_cleanup_inspected_logs.stdout | from_json).unopened | map(attribute="bytes") | sum }}'
+      candidate_archive_readback: '{{ jb_cleanup_inspected_logs.stdout | from_json }}'
+      minimum_root_free_bytes: '{{ jb_cleanup_min_free_bytes }}'
+      recovery_copy_exists: '{{ jb_cleanup_recovery_marker.stat.exists }}'
+      recovery_copy_sha256: '{{ jb_cleanup_recovery_marker.stat.checksum | default("absent") }}'
+
+- name: Apply the default non-disruptive cleanup actions
+  when: jb_cleanup_apply | bool
+  block:
+    - name: Stop if a previous runtime cleanup requires recovery
+      ansible.builtin.assert:
+        that: not jb_cleanup_recovery_marker.stat.exists
+        fail_msg: >-
+          An interrupted runtime maintenance backup remains at /var/lib/kubelet/config.yaml.tinydev-ubuntu-gc-original.
+          Use the approved recovery playbook and the original reported checksum before retrying cleanup.
+
+    - name: Clear downloaded APT archives, preserving installed packages and indexes
+      become: true
+      ansible.builtin.apt:
+        clean: true
+      register: jb_cleanup_apt_result
+
+    - name: Rotate journals and vacuum only archived logs older than the retention period
+      become: true
+      ansible.builtin.command: journalctl --rotate --vacuum-time={{ jb_cleanup_log_days }}d
+      changed_when: true
+      register: jb_cleanup_journal_result
+
+    - name: Recheck archive age and open handles immediately before removal
+      become: true
+      ansible.builtin.script:
+        cmd: >-
+          {{ (playbook_dir ~ '/../scripts/inspect-rotated-logs.py') | quote }}
+          --paths {{ jb_cleanup_log_candidates | map(attribute='path') | list | to_json | quote }}
+          --retained-days {{ jb_cleanup_log_days | int }}
+        executable: /usr/bin/python3
+      changed_when: false
+      register: jb_cleanup_archive_readback
+      failed_when: >-
+        jb_cleanup_archive_readback.rc != 0 or (jb_cleanup_archive_readback.stdout | from_json).errors | length > 0
+
+    - name: Remove only unopened rotated archives older than the retention period
+      become: true
+      ansible.builtin.file:
+        path: '{{ item.path }}'
+        state: absent
+      loop: '{{ (jb_cleanup_archive_readback.stdout | from_json).unopened }}'
+      loop_control:
+        label: '{{ item.path }}'
+      register: jb_cleanup_removed_logs
+
+    - name: Report actual cleanup actions and preserved open files
+      ansible.builtin.debug:
+        msg:
+          apt_cache_changed: '{{ jb_cleanup_apt_result.changed }}'
+          journal_output: '{{ jb_cleanup_journal_result.stdout_lines + jb_cleanup_journal_result.stderr_lines }}'
+          removed_archives: '{{ jb_cleanup_removed_logs.results | selectattr("changed") | map(attribute="item.path") | list }}'
+          retained_archive_readback: '{{ jb_cleanup_archive_readback.stdout | from_json }}'
+
+    - name: Measure downloaded package cache after cleanup
+      become: true
+      ansible.builtin.command: du -s -B1 /var/cache/apt/archives
+      changed_when: false
+      register: jb_cleanup_cache_after
+
+    - name: Measure journal storage after cleanup
+      become: true
+      ansible.builtin.command: journalctl --disk-usage
+      changed_when: false
+      register: jb_cleanup_journal_after
+
+    - name: Read root capacity after online cleanup
+      ansible.builtin.command: df -B1 --output=source,size,avail / /var/lib/containerd
+      changed_when: false
+      register: jb_cleanup_space_after
+
+    - name: Record remaining cleanup requirement and reclaimed bytes
+      ansible.builtin.set_fact:
+        jb_cleanup_free_bytes: '{{ jb_cleanup_space_after.stdout_lines[1].split()[-1] | int }}'
+
+    - name: Report online cleanup outcome
+      ansible.builtin.debug:
+        msg:
+          root_and_runtime_filesystems: '{{ jb_cleanup_space_after.stdout_lines }}'
+          root_reclaimed_bytes: '{{ (jb_cleanup_free_bytes | int) - (jb_cleanup_space_before.stdout_lines[1].split()[-1] | int) }}'
+          root_free_bytes: '{{ jb_cleanup_free_bytes }}'
+          target_free_bytes: '{{ jb_cleanup_min_free_bytes }}'
+          apt_download_cache_bytes: '{{ jb_cleanup_cache_after.stdout.split()[0] | int }}'
+          journal: '{{ jb_cleanup_journal_after.stdout }}'

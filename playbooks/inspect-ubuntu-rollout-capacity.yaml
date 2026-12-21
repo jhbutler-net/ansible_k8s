@@ -1,0 +1,48 @@
+---
+- name: Inspect root filesystem headroom for the Ubuntu release transition
+  hosts: masters:workers
+  gather_facts: true
+  tasks:
+    - name: Read current filesystem usage
+      ansible.builtin.command: df -B1 / /var /boot
+      changed_when: false
+      register: jb_capacity_df
+
+    - name: Read root storage device layout
+      ansible.builtin.command: lsblk -b -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS
+      changed_when: false
+      register: jb_capacity_lsblk
+
+    - name: Read persistent journal disk usage
+      become: true
+      ansible.builtin.command: journalctl --disk-usage
+      changed_when: false
+      register: jb_capacity_journal
+
+    - name: Measure root and runtime directory usage with low I/O priority
+      become: true
+      ansible.builtin.command: >-
+        ionice -c 3 nice -n 19 du -x -B1 --max-depth=1 {{ item }}
+      loop: ['/', '/var/lib', '/var/lib/containerd', '/var/log', '/var/cache']
+      changed_when: false
+      failed_when: false
+      register: jb_capacity_dirs
+
+    - name: List packaged Raspberry Pi and generic installed kernel images
+      ansible.builtin.command:
+        argv: [dpkg-query, -W, '-f=${db:Status-Abbrev}\t${Package}\t${Version}\n', 'linux-image-*']
+        expand_argument_vars: false
+      changed_when: false
+      register: jb_capacity_kernels
+
+    - name: Report read-only capacity evidence
+      ansible.builtin.debug:
+        msg:
+          hostname: '{{ ansible_facts.hostname }}'
+          filesystems: '{{ jb_capacity_df.stdout_lines }}'
+          devices: '{{ jb_capacity_lsblk.stdout_lines }}'
+          journal: '{{ jb_capacity_journal.stdout }}'
+          usage: '{{ jb_capacity_dirs.results | map(attribute="stdout_lines") | list }}'
+          directory_read_error: '{{ jb_capacity_dirs.results | selectattr("rc", "ne", 0) | map(attribute="item") | list }}'
+          installed_kernels: '{{ jb_capacity_kernels.stdout_lines | select("match", "^ii") | list }}'
+          running_kernel: '{{ ansible_facts.kernel }}'
