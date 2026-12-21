@@ -27,12 +27,23 @@
          and jb_release_job_result.rc is not none }}
     jb_release_detached: '{{ not (jb_release_job_result.finished | default(false) | bool) }}'
 
-- name: Require an actual successful result when the job returns a terminal status
+- name: Identify the explicitly approved EFI package failure from the original release job
+  ansible.builtin.set_fact:
+    jb_release_efi_recovery_required: >-
+      {{ jb_release_allow_efi_recovery | default(false) | bool and
+         jb_release_job_finished | bool and jb_release_job_result.rc | string == '1' and
+         jb_pilot_efi_stale_device | default('') | length > 0 and
+         ('mount: /var/lib/grub/esp: special device ' ~ jb_pilot_efi_stale_device ~ ' does not exist')
+         in jb_release_job_result.stderr | default('') and
+         'dpkg: error processing package grub-efi-amd64-signed (--configure)' in jb_release_job_result.stderr | default('') and
+         'dpkg: error processing package shim-signed (--configure)' in jb_release_job_result.stderr | default('') }}
+
+- name: Require an actual successful result or the explicitly approved recoverable EFI failure
   ansible.builtin.assert:
     that:
       - jb_release_job_result.rc is defined
       - jb_release_job_result.rc is not none
-      - jb_release_job_result.rc | string == '0'
+      - jb_release_job_result.rc | string == '0' or jb_release_efi_recovery_required | bool
     fail_msg: >-
       Release job {{ jb_release_job_id }} did not return a successful process exit.
       {{ jb_release_job_result.msg | default('') }} {{ jb_release_job_result.stderr | default('') }}

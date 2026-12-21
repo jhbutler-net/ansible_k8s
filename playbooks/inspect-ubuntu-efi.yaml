@@ -1,0 +1,48 @@
+---
+- name: Inspect AMD64 EFI boot and package state
+  hosts: x64-masters:x64-workers
+  gather_facts: false
+  vars:
+    jb_efi_report_root: '{{ lookup("ansible.builtin.env", "HOME") }}/.local/state/ansible-k8s/ubuntu-efi'
+  tasks:
+    - name: Read mounted EFI identity, GRUB configuration, boot entries and package health
+      become: true
+      ansible.builtin.script:
+        cmd: "{{ (playbook_dir ~ '/../scripts/ubuntu-efi-inspect.py') | quote }}"
+        executable: /usr/bin/python3
+      vars:
+        ansible_python_interpreter: /usr/bin/python3
+      register: jb_efi_inspection
+      changed_when: false
+
+    - name: Record the EFI evidence and report location
+      ansible.builtin.set_fact:
+        jb_efi_report: '{{ jb_efi_inspection.stdout | from_json }}'
+        jb_efi_report_dir: '{{ jb_efi_report_root }}/{{ inventory_hostname }}'
+
+    - name: Create private local EFI evidence directory
+      delegate_to: localhost
+      become: false
+      ansible.builtin.file:
+        path: '{{ jb_efi_report_dir }}'
+        state: directory
+        mode: '0700'
+      changed_when: false
+
+    - name: Save the EFI inspection report for review
+      delegate_to: localhost
+      become: false
+      ansible.builtin.copy:
+        dest: '{{ jb_efi_report_dir }}/latest-inspect.json'
+        content: '{{ jb_efi_report | combine({"inspected_utc": now(utc=true, fmt="%Y-%m-%dT%H:%M:%SZ")}) | to_nice_json }}'
+        mode: '0600'
+      changed_when: false
+
+    - name: Report the durable EFI inspection location and boot identity
+      ansible.builtin.debug:
+        msg:
+          report: '{{ jb_efi_report_dir }}/latest-inspect.json'
+          uefi_booted: '{{ jb_efi_report.uefi_booted }}'
+          esp_source: '{{ jb_efi_report.esp_source }}'
+          grub_install_devices: '{{ jb_efi_report.grub_install_devices }}'
+          dpkg_audit: '{{ jb_efi_report.dpkg_audit.stdout }}'

@@ -10,6 +10,29 @@
       - >-
         ansible_facts['distribution_release'] == ('resolute' if jb_maintenance_mode == 'verify' else 'noble')
 
+- name: Inspect and verify AMD64 EFI installation targets before or after the release upgrade
+  when: ansible_facts['architecture'] == 'x86_64'
+  block:
+    - name: Inspect current EFI boot and GRUB package state
+      become: true
+      ansible.builtin.script:
+        cmd: "{{ (playbook_dir ~ '/../scripts/ubuntu-efi-inspect.py') | quote }}"
+        executable: /usr/bin/python3
+      register: jb_release_efi_inspection
+      changed_when: false
+
+    - name: Record AMD64 EFI preflight evidence
+      ansible.builtin.set_fact:
+        jb_release_efi_evidence: '{{ jb_release_efi_inspection.stdout | from_json }}'
+
+    - name: Require valid EFI bootloader installation targets
+      ansible.builtin.assert:
+        that: jb_release_efi_evidence.preflight_errors | length == 0
+        fail_msg: >-
+          Repair GRUB EFI installation devices before proceeding:
+          {{ jb_release_efi_evidence.preflight_errors | join('; ') }}.
+          Run inspect-ubuntu-efi.yaml to save the boot-device evidence.
+
 - name: Inspect Pi firmware before upgrading
   when: inventory_hostname in groups.get('pi-workers', []) or (not jb_membership.stat.exists and ansible_facts['architecture'] == 'aarch64')
   block:

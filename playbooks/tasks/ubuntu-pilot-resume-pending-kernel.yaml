@@ -11,6 +11,8 @@
 
 - name: Observe the existing release job without starting another upgrader
   ansible.builtin.include_tasks: ubuntu-release-poll-job.yaml
+  vars:
+    jb_release_allow_efi_recovery: '{{ jb_pilot_efi_recovery | default(false) | bool }}'
 
 - name: Verify and activate the pending kernel only after a successful release result
   when: not jb_release_detached | bool
@@ -21,12 +23,6 @@
     - name: Require that the existing job completed the Resolute release transition
       ansible.builtin.assert:
         that: ansible_facts.distribution_release == 'resolute'
-
-    - name: Verify package configuration is complete before rebooting
-      ansible.builtin.command: dpkg --audit
-      changed_when: false
-      register: jb_pilot_preboot_audit
-      failed_when: jb_pilot_preboot_audit.rc != 0 or jb_pilot_preboot_audit.stdout | trim | length > 0
 
     - name: Require the package manager lock files are unused
       become: true
@@ -70,11 +66,26 @@
       register: jb_pilot_preboot_config
       failed_when: jb_pilot_preboot_config.stat.checksum | default('') != jb_containerd_config_sha256
 
-    - name: Report successful release job and pre-boot evidence
+    - name: Repair the specifically approved GRUB EFI package failure before kernel activation
+      ansible.builtin.include_tasks: ubuntu-pilot-efi-recovery.yaml
+      when: jb_release_efi_recovery_required | default(false) | bool
+
+    - name: Verify package configuration is complete before rebooting
+      ansible.builtin.command: dpkg --audit
+      changed_when: false
+      register: jb_pilot_preboot_audit
+      failed_when: jb_pilot_preboot_audit.rc != 0 or jb_pilot_preboot_audit.stdout | trim | length > 0
+
+    - name: Require completion of any approved EFI package repair before kernel activation
+      ansible.builtin.assert:
+        that: not jb_release_efi_recovery_required | default(false) | bool or jb_efi_recovery_completed | default(false) | bool
+
+    - name: Report release job result and verified pre-boot evidence
       ansible.builtin.debug:
         msg:
           release_job_id: '{{ jb_pilot_async_job_id }}'
           release_job_rc: '{{ jb_release_job_result.rc }}'
+          efi_package_recovery_completed: '{{ jb_efi_recovery_completed | default(false) }}'
           installed_kernel: '{{ jb_pilot_preboot_kernel.stdout_lines }}'
           held_packages: '{{ jb_pilot_preboot_holds.stdout_lines }}'
           configuration_sha256: '{{ jb_pilot_preboot_config.stat.checksum }}'

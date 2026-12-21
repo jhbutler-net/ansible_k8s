@@ -30,6 +30,14 @@
           - ansible_facts.distribution_release in (['noble', 'resolute'] if jb_pilot_mode == 'resume' else ['noble'])
           - ansible_facts.architecture == jb_pilot_architecture | default('')
           - jb_pilot_mode in ['inspect', 'apply', 'resume']
+          - >-
+            not jb_pilot_efi_recovery | default(false) | bool or
+            (jb_pilot_mode == 'resume' and ansible_facts.architecture == 'x86_64' and
+             ansible_facts.distribution_release == 'resolute' and jb_pilot_efi_recovery_approval | default('') | length > 0 and
+             jb_pilot_efi_stale_device | default('') is match('^/dev/disk/by-id/[^/]+-part[0-9]+$') and
+             jb_pilot_efi_expected_device | default('') is match('^/dev/disk/by-id/[^/]+-part[0-9]+$') and
+             jb_pilot_efi_expected_device != jb_pilot_efi_stale_device and
+             jb_pilot_efi_expected_partuuid | default('') is match('^[a-fA-F0-9-]{36}$'))
           - not jb_pilot_detach_after_launch | bool or jb_pilot_mode == 'apply'
           - jb_pilot_resolute_containerd_package | default('') is match('^2\\.4\\.2-.*ubuntu\\.26\\.04.*resolute$')
           - jb_cleanup_accepted_downtime is defined
