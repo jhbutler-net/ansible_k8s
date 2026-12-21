@@ -247,15 +247,20 @@ The playbook verifies the target identity and policy, captures workload/PVC iden
 
 Before restoring scheduling, the playbook verifies the containerd configuration checksum, running services, actual host kernel and matching updated Ready node state, package versions, holds and signed sources. It then uncordons, checks the original cluster and PVC baseline, exercises RBD provision/write/read/remount/snapshot recovery and verifies an actual gVisor runtime pod scheduled to the upgraded worker with DNS. It rechecks service and storage recovery after the smoke tests. A failure after cordon retains isolation and records the failed stage. The report includes the boot, packages, config, source plan, original baseline, storage/gVisor checks and failed-stage details in `~/.local/state/ansible-k8s/ubuntu-cleanup/k8s-worker4/latest-pilot-apply.json`, with a unique per-run directory and individual phase JSON. Inspect mode writes `latest-pilot-inspect.json`. The agent can read these reports without extracting console output.
 
-If the worker has already booted Resolute, remains drained and cordoned, and failed before successful recovery, review the last checkpoint and record explicit retry approval. The original baseline is saved in the local `latest-pilot-resume-vars.json`; resume skips the Noble preparation and release transition and retries the reviewed reconciliation/verification/recovery. Recover the original kubelet configuration first if a GC recovery marker remains. If the host fails to boot, use the accepted physical-access and reprovision path; never run the release upgrader again on Resolute. If a failure after uncordon leaves new ordinary workloads on the worker, review a fresh drain scope before resuming.
+The pilot launches the release-upgrader as an independent remote Ansible async job and saves its job ID alongside the original baseline **before polling**. Polls use fresh SSH connections and the stable `/usr/bin/python3` interpreter path. The job can continue across a controller disconnect; temporary exact-version APT preferences remain while the job is active. When the owner wants to launch the job and return from the controller intentionally, add `-e jb_pilot_detach_after_launch=true` to the apply invocation. The report will show `detached`, and `latest-pilot-resume-vars.json` contains both the original baseline path and release job ID. If a connection is lost during polling, the report likewise identifies a detached job. Do not start another LTS transition.
+
+Stop the original owner controller or let its deliberate detach finish before starting an independently approved resume. On a drained, cordoned worker, resume attaches to the saved release job if the new kernel has yet to boot, waits for an actual successful exit, verifies package-manager idle state, the installed Linux 7 kernel and held packages, and then activates the staged boot assets. It continues the reviewed source/runtime reconciliation and validates scheduling and workloads. It supports the original job while still on Noble or already on Resolute, and also supports a resumed reconciliation after the new kernel has booted. If a failure after uncordon leaves ordinary workloads on the worker, review a fresh drain scope before proceeding. If the host fails to boot, use the accepted physical-access and reprovision path.
 
 ```sh
 uv run ansible-playbook -i cluster.yaml playbooks/upgrade-ubuntu-joined-worker.yaml \
   --limit k8s-worker4 -e @playbooks/vars/ubuntu-pilot-worker4.yaml \
-  -e jb_pilot_mode=resume \
+  -e jb_pilot_mode=resume -e jb_pilot_prior_run_stopped=true \
   -e @"$HOME/.local/state/ansible-k8s/ubuntu-cleanup/k8s-worker4/latest-pilot-resume-vars.json" \
   -e jb_maintenance_approval=https://github.com/jhbutler-net/BareMetalK8s/issues/387
 ```
+
+For an interrupted older pilot whose saved resume file predates the job-ID checkpoint, supply the verified original `jb_pilot_async_job_id` explicitly. The completion guard checks the original job result before rebooting a pre-activation worker. Recovery does not launch a second release upgrader.
+
 
 Review the report and current cluster readback with Joel before selecting and approving the second architecture pilot.
 

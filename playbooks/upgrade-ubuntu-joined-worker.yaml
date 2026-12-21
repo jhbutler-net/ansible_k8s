@@ -12,6 +12,7 @@
     - vars/ubuntu-release-reconcile.yaml
   vars:
     jb_pilot_mode: inspect
+    jb_pilot_detach_after_launch: false
     jb_cleanup_report_mode: 'pilot-{{ jb_pilot_mode }}'
     jb_cleanup_min_free_bytes: 16106127360
     jb_cleanup_report_outcome: incomplete
@@ -22,9 +23,10 @@
           - ansible_play_hosts_all | length == 1
           - inventory_hostname == jb_maintenance_host | default('')
           - ansible_facts.hostname == inventory_hostname
-          - ansible_facts.distribution_release == ('resolute' if jb_pilot_mode == 'resume' else 'noble')
+          - ansible_facts.distribution_release in (['noble', 'resolute'] if jb_pilot_mode == 'resume' else ['noble'])
           - ansible_facts.architecture == jb_pilot_architecture | default('')
           - jb_pilot_mode in ['inspect', 'apply', 'resume']
+          - not jb_pilot_detach_after_launch | bool or jb_pilot_mode == 'apply'
           - jb_pilot_resolute_containerd_package | default('') is match('^2\\.4\\.2-.*ubuntu\\.26\\.04.*resolute$')
           - jb_cleanup_accepted_downtime is defined
           - jb_cleanup_accepted_emptydir is defined
@@ -184,22 +186,42 @@
                 jb_cleanup_report_phase: pilot-noble-prepared
                 jb_cleanup_report_status: running
 
-            - name: Upgrade the drained worker to Ubuntu 26.04.1
+            - name: Launch or complete the drained worker's Ubuntu 26.04.1 upgrade
               ansible.builtin.include_tasks: tasks/ubuntu-release-upgrade.yaml
               vars:
                 jb_maintenance_mode: apply
                 jb_containerd_package: '{{ jb_worker_noble_containerd }}'
                 jb_release_gvisor_package: '{{ jb_worker_gvisor_package }}'
+                jb_release_detach_after_launch: '{{ jb_pilot_detach_after_launch | bool }}'
 
             - name: Save release and boot evidence before runtime reconciliation
               ansible.builtin.include_tasks: tasks/ubuntu-cleanup-report-write.yaml
               vars:
                 jb_cleanup_report_phase: pilot-resolute-booted
                 jb_cleanup_report_status: running
+              when: not jb_release_detached | default(false) | bool
 
         - name: Validate the owner-approved resume of an already-upgraded worker
           when: jb_pilot_mode == 'resume'
           block:
+            - name: Require the first owner controller has exited or deliberately detached
+              ansible.builtin.assert:
+                that: jb_pilot_prior_run_stopped | default(false) | bool
+                fail_msg: End the previous owner controller before starting a resumed run.
+
+            - name: Check the local owner controller for an original apply command
+              delegate_to: localhost
+              ansible.builtin.command: ps -axo command
+              changed_when: false
+              register: jb_pilot_controller_processes
+
+            - name: Refuse concurrent owner apply and resume for the selected worker
+              ansible.builtin.assert:
+                that: >-
+                  jb_pilot_controller_processes.stdout_lines | select('search', 'ansible-playbook.*upgrade-ubuntu-joined-worker[.]yaml')
+                  | select('search', 'jb_pilot_mode=apply') | select('search', inventory_hostname) | list | length == 0
+                fail_msg: The original owner apply controller still appears to be running. End it before attaching a new controller.
+
             - name: Require the original pilot baseline from the durable report
               ansible.builtin.assert:
                 that: jb_cleanup_baseline_path | default('') is match('^/var/tmp/ubuntu-pilot-baseline-[A-Za-z0-9_-]+/baseline[.]json$')
@@ -214,6 +236,10 @@
               failed_when: >-
                 not jb_pilot_resume_baseline.stat.exists or not jb_pilot_resume_baseline.stat.isreg or
                 jb_pilot_resume_baseline.stat.uid != 0 or jb_pilot_resume_baseline.stat.mode != '0600' or jb_pilot_resume_baseline.stat.size == 0
+
+            - name: Record that the original resume baseline has been verified
+              ansible.builtin.set_fact:
+                jb_pilot_resume_baseline_validated: true
 
             - name: Verify the selected worker is still cordoned and drained
               ansible.builtin.include_tasks: tasks/maintenance-target.yaml
@@ -235,14 +261,23 @@
                 jb_cleanup_report_phase: pilot-resume
                 jb_cleanup_report_status: running
 
+        - name: Complete pending kernel activation for an interrupted but successful release job
+          ansible.builtin.include_tasks: tasks/ubuntu-pilot-resume-pending-kernel.yaml
+          when:
+            - jb_pilot_mode == 'resume'
+            - ansible_facts.distribution_release == 'noble' or ansible_facts.kernel is version('7.0', '<')
+
         - name: Reconcile and verify the upgraded worker, then restore its placement
-          when: jb_pilot_mode in ['apply', 'resume']
+          when:
+            - jb_pilot_mode in ['apply', 'resume']
+            - not jb_release_detached | default(false) | bool
           block:
             - name: Reconcile reviewed signed sources, Resolute containerd and the pinned gVisor release
               ansible.builtin.include_tasks: tasks/ubuntu-release-reconcile.yaml
               vars:
                 jb_maintenance_mode: apply
                 jb_reconcile_joined_worker: true
+                ansible_python_interpreter: /usr/bin/python3
                 jb_noble_containerd_package: '{{ jb_worker_noble_containerd }}'
                 jb_containerd_package: '{{ jb_pilot_resolute_containerd_package }}'
                 jb_release_gvisor_package: '{{ jb_worker_gvisor_package }}'
@@ -251,6 +286,7 @@
               ansible.builtin.include_tasks: tasks/ubuntu-release-upgrade.yaml
               vars:
                 jb_maintenance_mode: verify
+                ansible_python_interpreter: /usr/bin/python3
                 jb_containerd_package: '{{ jb_pilot_resolute_containerd_package }}'
                 jb_release_gvisor_package: '{{ jb_worker_gvisor_package }}'
 
@@ -288,12 +324,14 @@
 
         - name: Require the full completion gate for a requested upgrade or resume
           ansible.builtin.assert:
-            that: jb_pilot_mode == 'inspect' or jb_pilot_completed | default(false) | bool
+            that: jb_pilot_mode == 'inspect' or jb_pilot_completed | default(false) | bool or jb_release_detached | default(false) | bool
             fail_msg: The pilot remains incomplete; consult the saved checkpoint report.
 
         - name: Report successful inspection or the complete pilot
           ansible.builtin.set_fact:
-            jb_cleanup_report_outcome: '{{ "success" if jb_pilot_completed | default(false) | bool else "inspection-complete" }}'
+            jb_cleanup_report_outcome: >-
+              {{ 'detached' if jb_release_detached | default(false) | bool else
+                 ('success' if jb_pilot_completed | default(false) | bool else 'inspection-complete') }}
       rescue:
         - name: Record the original failed stage in the persistent report
           ansible.builtin.set_fact:

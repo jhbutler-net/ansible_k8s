@@ -18,6 +18,9 @@
       pilot_package_holds: '{{ jb_release_holds.stdout_lines | default([]) }}'
       pilot_gvisor_smoke: '{{ jb_pilot_gvisor_result.stdout_lines | default([]) }}'
       pilot_lts_offer: '{{ jb_release_offer.stdout_lines | default([]) }}'
+      pilot_release_async_job_id: '{{ jb_release_job_id | default(jb_pilot_async_job_id | default("")) }}'
+      pilot_release_async_finished: '{{ jb_release_job_finished | default(false) }}'
+      pilot_release_async_rc: '{{ jb_release_job_result.rc | default(none) }}'
       pilot_reconciled_sources: '{{ jb_reconcile_sources | default([]) | map(attribute="path") | list }}'
       pilot_previous_sources: '{{ jb_reconcile_joined_previous_sources | default([]) }}'
       original_baseline_host: '{{ jb_drain_host | default("") }}'
@@ -98,12 +101,15 @@
   ansible.builtin.copy:
     dest: '{{ item }}'
     mode: '0600'
-    content: '{{ {"jb_cleanup_baseline_path": jb_cleanup_report_summary.original_baseline_path} | to_nice_json }}'
+    content: >-
+      {{ {'jb_cleanup_baseline_path': jb_cleanup_report_summary.original_baseline_path}
+         | combine({'jb_pilot_async_job_id': jb_cleanup_report_summary.pilot_release_async_job_id}
+                   if jb_cleanup_report_summary.pilot_release_async_job_id | length > 0 else {}) | to_nice_json }}
   loop:
     - '{{ jb_cleanup_report_dir.path }}/pilot-resume-vars.json'
     - '{{ jb_cleanup_report_host_dir }}/latest-pilot-resume-vars.json'
   when:
-    - jb_cleanup_report_mode == 'pilot-apply'
+    - jb_cleanup_report_mode == 'pilot-apply' or (jb_cleanup_report_mode == 'pilot-resume' and jb_pilot_resume_baseline_validated | default(false) | bool)
     - jb_cleanup_report_summary.original_baseline_path | length > 0
   changed_when: false
 

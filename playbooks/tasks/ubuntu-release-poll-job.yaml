@@ -1,0 +1,49 @@
+---
+- name: Require the exact existing detached release job ID
+  ansible.builtin.assert:
+    that: jb_release_job_id | default('') is match('^j[0-9]+[.][0-9]+$')
+
+- name: Poll the existing release job over fresh SSH connections and the current Ubuntu Python
+  become: true
+  vars:
+    ansible_ssh_args: '-C -o ControlMaster=no -o ControlPersist=no -o ControlPath=none'
+    ansible_python_interpreter: /usr/bin/python3
+  ansible.builtin.async_status:
+    jid: '{{ jb_release_job_id }}'
+    mode: status
+  register: jb_release_job_result
+  changed_when: false
+  failed_when: false
+  until: jb_release_job_result.finished | default(false) | bool
+  retries: 240
+  delay: 60
+  ignore_errors: true
+  ignore_unreachable: true
+
+- name: Record whether the existing job returned a definitive result
+  ansible.builtin.set_fact:
+    jb_release_job_finished: >-
+      {{ jb_release_job_result.finished | default(false) | bool and jb_release_job_result.rc is defined
+         and jb_release_job_result.rc is not none }}
+    jb_release_detached: '{{ not (jb_release_job_result.finished | default(false) | bool) }}'
+
+- name: Require an actual successful result when the job returns a terminal status
+  ansible.builtin.assert:
+    that:
+      - jb_release_job_result.rc is defined
+      - jb_release_job_result.rc is not none
+      - jb_release_job_result.rc | string == '0'
+    fail_msg: >-
+      Release job {{ jb_release_job_id }} did not return a successful process exit.
+      {{ jb_release_job_result.msg | default('') }} {{ jb_release_job_result.stderr | default('') }}
+  when: jb_release_job_result.finished | default(false) | bool
+
+- name: Report that the remote job remains detached when SSH or polling is interrupted
+  ansible.builtin.debug:
+    msg: >-
+      The release job {{ jb_release_job_id }} has no terminal result yet. Its held package pin remains installed.
+      Resume with the saved pilot inputs rather than starting another upgrade.
+  when: jb_release_detached | bool
+
+- name: Reset the controller connection after observing the job so later tasks cannot reuse a stale SSH session
+  ansible.builtin.meta: reset_connection
