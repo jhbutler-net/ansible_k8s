@@ -39,7 +39,9 @@ uv run ansible-playbook -i cluster.yaml playbooks/inspect-ubuntu-rollout-capacit
 
 The 20–21 December audit found that both worker1 (5.86 GiB free) and worker2 (9.62 GiB free) are below the 15 GiB root preflight floor, and all nine joined hosts use the repository-owned Noble proposed policy. Track these through [#409](https://github.com/jhbutler-net/BareMetalK8s/issues/409), [#410](https://github.com/jhbutler-net/BareMetalK8s/issues/410), and [#411](https://github.com/jhbutler-net/BareMetalK8s/issues/411). The root and containerd directories share the same filesystem on both workers. Cleanup may be insufficient; the final measured free space determines whether storage expansion remains necessary.
 
-The cleanup playbook defaults to inspection and reports root and runtime filesystem bytes, the deficit, APT download cache, archived journal usage, exact rotated file candidates, eligible bytes and open handles, and, when the root target is at risk, runtime object counts, existing kubelet checksum, recovery copy status and temporary GC thresholds. Use the checked-in worker-specific scope files:
+The cleanup playbook defaults to inspection and reports root and runtime filesystem bytes, the deficit, APT download cache, archived journal usage, exact rotated file candidates, eligible bytes and open handles, and, when the root target is at risk, runtime object counts, existing kubelet checksum, recovery copy status and temporary GC thresholds. It also saves a concise JSON report on the operator's machine under `~/.local/state/ansible-k8s/ubuntu-cleanup/<worker>/` (override with an absolute `jb_cleanup_report_root`). Each run has its own private `report.json` and updates `latest-inspect.json`, `latest-apply.json` or `latest-recovery.json`, including the phase, capacity, original baseline, kubelet checksums, recovery results and any failed task. The playbook prints the report path at the start and finish. Checkpoints are saved before the drain and again before GC modifies the kubelet configuration, so an interruption leaves the preserved recovery evidence. Share the latest JSON report for triage without retrieving individual tasks from terminal output.
+
+Use the checked-in worker-specific scope files:
 
 ```sh
 uv run ansible-playbook -i cluster.yaml playbooks/cleanup-ubuntu-worker.yaml \
@@ -94,6 +96,15 @@ uv run ansible-playbook -i cluster.yaml playbooks/resume-ubuntu-cleanup-recovery
   --limit k8s-worker1 -e @playbooks/vars/ubuntu-cleanup-worker1.yaml \
   -e 'jb_cleanup_baseline_path=REPLACE_WITH_ORIGINAL_BASELINE_PATH' \
   -e 'jb_gc_expected_checksum=REPLACE_WITH_REPORTED_ORIGINAL_SHA256' \
+  -e jb_maintenance_approval=https://github.com/jhbutler-net/BareMetalK8s/issues/409
+```
+
+For subsequent cleanup runs with local reports, the playbook also saves the original baseline path and SHA-256 as `latest-recovery-vars.json` alongside the worker's report. Use it directly, without copying individual values from the playbook output:
+
+```sh
+uv run ansible-playbook -i cluster.yaml playbooks/resume-ubuntu-cleanup-recovery.yaml \
+  --limit k8s-worker1 -e @playbooks/vars/ubuntu-cleanup-worker1.yaml \
+  -e @"$HOME/.local/state/ansible-k8s/ubuntu-cleanup/k8s-worker1/latest-recovery-vars.json" \
   -e jb_maintenance_approval=https://github.com/jhbutler-net/BareMetalK8s/issues/409
 ```
 
