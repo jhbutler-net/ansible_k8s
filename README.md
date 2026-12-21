@@ -32,6 +32,13 @@ kubectl --namespace hermes-agent auth can-i \
 kubectl --namespace hermes-agent get pods
 ```
 
+## SSH authorization for maintenance
+
+For approval-based SSH agents, approve the application running Ansible with a
+bounded 2–8 hour window suited to the expected workflow duration. See the
+[owner prerequisites](docs/maintenance/ubuntu-resolute.md#owner-prerequisites-for-every-operation)
+for 1Password settings and reauthorization guidance.
+
 ## Kubernetes 1.36 patch maintenance
 
 The [TinyDev 1.36.8 alignment runbook](docs/maintenance/kubernetes-1.36-patch-alignment.md)
