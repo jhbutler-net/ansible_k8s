@@ -1,0 +1,14 @@
+---
+jb_maintenance_mode: inspect
+jb_release_packages: [kubeadm, kubelet, kubectl]
+jb_release_gvisor_package: ''
+jb_release_runtime_packages: "{{ ['containerd.io'] + (['runsc'] if jb_release_gvisor_package | length > 0 else []) }}"
+jb_release_all_packages: '{{ jb_release_packages + jb_release_runtime_packages }}'
+jb_release_pin_file: /etc/apt/preferences.d/99-tinydev-release-pins.pref
+jb_release_base_pins:
+  kubeadm: "{{ jb_k8s_package_version }}"
+  kubelet: "{{ jb_k8s_package_version }}"
+  kubectl: "{{ jb_k8s_package_version }}"
+  containerd.io: "{{ jb_containerd_package | default(jb_release_versions.results[3].stdout) }}"
+jb_release_pin_versions: >-
+  {{ jb_release_base_pins | combine({'runsc': jb_release_gvisor_package} if jb_release_gvisor_package | length > 0 else {}) }}

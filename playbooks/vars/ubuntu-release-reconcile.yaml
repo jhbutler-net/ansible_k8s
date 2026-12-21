@@ -1,0 +1,51 @@
+---
+jb_maintenance_mode: inspect
+jb_reconcile_joined_worker: false
+jb_release_gvisor_package: ''
+jb_release_gvisor_date: "{{ jb_release_gvisor_package.split('.')[0] }}"
+jb_gvisor_keyring: /etc/apt/keyrings/gvisor.asc
+jb_noble_containerd_package: 2.4.2-4~ubuntu.24.04~noble
+jb_containerd_package: 2.4.2-1~ubuntu.26.04~resolute
+jb_release_packages: [kubeadm, kubelet, kubectl]
+jb_reconcile_all_packages: "{{ jb_release_packages + ['containerd.io'] + (['runsc'] if jb_reconcile_joined_worker | bool else []) }}"
+jb_reconcile_base_versions:
+  kubeadm: '{{ jb_k8s_package_version }}'
+  kubelet: '{{ jb_k8s_package_version }}'
+  kubectl: '{{ jb_k8s_package_version }}'
+  containerd.io: '{{ jb_containerd_package }}'
+jb_reconcile_target_versions: >-
+  {{ jb_reconcile_base_versions | combine({'runsc': jb_release_gvisor_package} if jb_reconcile_joined_worker | bool else {}) }}
+jb_reconcile_expected_origins:
+  kubeadm: 'pkgs\.k8s\.io/core:/stable:/v1\.36/deb'
+  kubelet: 'pkgs\.k8s\.io/core:/stable:/v1\.36/deb'
+  kubectl: 'pkgs\.k8s\.io/core:/stable:/v1\.36/deb'
+  containerd.io: 'download\.docker\.com/linux/ubuntu resolute/stable'
+  runsc: 'storage\.googleapis\.com/gvisor/releases {{ jb_release_gvisor_date }}/main'
+jb_release_pin_file: /etc/apt/preferences.d/99-tinydev-release-pins.pref
+jb_dpkg_arch: "{{ 'arm64' if ansible_facts['architecture'] == 'aarch64' else 'amd64' }}"
+jb_docker_keyring: /etc/apt/keyrings/containerd.asc
+jb_kubernetes_keyring: /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+jb_reconcile_spare_sources:
+  - path: /etc/apt/sources.list.d/download_docker_com_linux_ubuntu.sources
+    content: |
+      Types: deb
+      URIs: https://download.docker.com/linux/ubuntu
+      Suites: resolute
+      Components: stable
+      Architectures: {{ jb_dpkg_arch }}
+      Signed-By: {{ jb_docker_keyring }}
+  - path: /etc/apt/sources.list.d/kubernetes.sources
+    content: |
+      Types: deb
+      URIs: https://pkgs.k8s.io/core:/stable:/v1.36/deb/
+      Suites: /
+      Signed-By: {{ jb_kubernetes_keyring }}
+jb_reconcile_old_pin_versions: >-
+  {{ jb_reconcile_target_versions | combine({'containerd.io': jb_noble_containerd_package}) }}
+jb_expected_old_pin: |
+  {% for package, version in jb_reconcile_old_pin_versions.items() %}
+  Package: {{ package }}
+  Pin: version {{ version }}
+  Pin-Priority: 999
+
+  {% endfor %}

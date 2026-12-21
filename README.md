@@ -55,3 +55,8 @@ Before the joined release pilots, use the read-only rollout and capacity audits,
 conditional native kubelet GC, and `reconcile-ubuntu-stable-sources.yaml` for the
 reviewed stable Noble source transition. See the runbook for the exact worker
 scopes, approval records, before/after evidence, and interrupted-cleanup recovery.
+
+For the joined ARM64/AMD64 pilot, use the inspect-by-default
+`upgrade-ubuntu-joined-worker.yaml` with the reviewed single-worker policy and
+owner approval. The Ubuntu runbook records the pilot commands and persistent
+phase report/resume inputs.

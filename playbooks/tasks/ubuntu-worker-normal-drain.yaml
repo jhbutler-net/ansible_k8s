@@ -1,0 +1,87 @@
+---
+- name: Recheck last-minute drain prerequisites and storage safe-to-stop
+  ansible.builtin.include_tasks: k8s-patch-gate.yaml
+  loop: '{{ jb_k8s_drain_categories }}'
+  loop_control:
+    loop_var: jb_k8s_gate_category
+  vars:
+    jb_k8s_gate_phase: drain
+    jb_k8s_gate_node: '{{ inventory_hostname }}'
+
+- name: Rehearse normal Eviction API on the reviewed owner context
+  delegate_to: localhost
+  ansible.builtin.command: >-
+    kubectl --context {{ jb_cleanup_controller_context | quote }} drain {{ inventory_hostname }}
+    --ignore-daemonsets --delete-emptydir-data --dry-run=server --timeout=2m
+  changed_when: false
+  register: jb_cleanup_drain_plan
+
+- name: Report eviction rehearsal
+  ansible.builtin.debug:
+    var: jb_cleanup_drain_plan.stdout_lines
+
+- name: Read fresh pod volume placement before eviction
+  become: true
+  delegate_to: '{{ jb_drain_host }}'
+  ansible.builtin.command: >-
+    kubectl --kubeconfig=/etc/kubernetes/admin.conf get pods -A
+    --field-selector spec.nodeName={{ inventory_hostname }} -o json
+  register: jb_cleanup_drain_pods
+  changed_when: false
+
+- name: Require temporary volumes to match the names reviewed for this worker
+  ansible.builtin.assert:
+    that: >-
+      item.spec.volumes | default([]) | selectattr('emptyDir', 'defined') | map(attribute='name') | list
+      | difference(jb_cleanup_accepted_emptydir_volumes | default([])) | length == 0
+    fail_msg: >-
+      Unreviewed temporary volumes on {{ item.metadata.namespace }}/{{ item.metadata.name }}:
+      {{ item.spec.volumes | default([]) | selectattr('emptyDir', 'defined') | map(attribute='name') | list }}.
+  loop: '{{ (jb_cleanup_drain_pods.stdout | from_json)["items"] }}'
+  loop_control:
+    label: '{{ item.metadata.namespace }}/{{ item.metadata.name }}'
+  when:
+    - item.status.phase not in ['Succeeded', 'Failed']
+    - item.metadata.ownerReferences | default([]) | selectattr('kind', 'equalto', 'DaemonSet') | list | length == 0
+
+- name: Recheck Velero is idle immediately before eviction
+  ansible.builtin.include_tasks: k8s-patch-gate.yaml
+  vars:
+    jb_k8s_gate_category: velero
+    jb_k8s_gate_phase: before
+    jb_k8s_gate_node: '{{ inventory_hostname }}'
+
+- name: Read backup and restore phases at the eviction boundary
+  become: true
+  delegate_to: '{{ jb_drain_host }}'
+  ansible.builtin.command: >-
+    kubectl --kubeconfig=/etc/kubernetes/admin.conf get {{ item }} -n velero
+    -o json
+  loop: [backups.velero.io, restores.velero.io]
+  register: jb_cleanup_eviction_velero
+  changed_when: false
+
+- name: Require every Velero record to have a known terminal phase
+  ansible.builtin.assert:
+    that: >-
+      item.status.phase | default('Unknown') in ['Completed', 'Failed', 'PartiallyFailed', 'FailedValidation']
+    fail_msg: >-
+      Velero {{ item.kind }} {{ item.metadata.name }} phase {{ item.status.phase | default('Unknown') }};
+      wait for backup/restore tasks to finish before approving retry.
+  loop: >-
+    {{ (jb_cleanup_eviction_velero.results[0].stdout | from_json)['items'] +
+       (jb_cleanup_eviction_velero.results[1].stdout | from_json)['items'] }}
+  loop_control:
+    label: '{{ item.metadata.name }}: {{ item.status.phase | default("Unknown") }}'
+
+- name: Drain the worker with only reviewed emptyDir disposal using normal eviction
+  delegate_to: localhost
+  ansible.builtin.command: >-
+    kubectl --context {{ jb_cleanup_controller_context | quote }} drain {{ inventory_hostname }}
+    --ignore-daemonsets --delete-emptydir-data --timeout=30m
+  changed_when: true
+  register: jb_cleanup_drain_result
+
+- name: Report completed drain
+  ansible.builtin.debug:
+    var: jb_cleanup_drain_result.stdout_lines

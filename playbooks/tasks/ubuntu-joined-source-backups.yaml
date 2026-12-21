@@ -1,0 +1,53 @@
+---
+- name: Verify each reviewed joined source still matches the inspected checksum
+  become: true
+  ansible.builtin.stat:
+    path: '{{ item.path }}'
+    follow: false
+    checksum_algorithm: sha256
+  loop: '{{ jb_reconcile_joined_previous_sources }}'
+  register: jb_joined_source_actual
+  failed_when: >-
+    not jb_joined_source_actual.stat.exists or not jb_joined_source_actual.stat.isreg or jb_joined_source_actual.stat.checksum != item.sha256
+
+- name: Inspect previous copies before saving the reviewed joined sources
+  become: true
+  ansible.builtin.stat:
+    path: '{{ item.path }}.tinydev-release-original'
+    follow: false
+    checksum_algorithm: sha256
+  loop: '{{ jb_reconcile_joined_previous_sources }}'
+  register: jb_joined_source_backup
+  failed_when: >-
+    jb_joined_source_backup.stat.exists and
+    (not jb_joined_source_backup.stat.isreg or jb_joined_source_backup.stat.checksum != item.sha256)
+
+- name: Save private backups of the exact reviewed previous definitions
+  become: true
+  ansible.builtin.copy:
+    remote_src: true
+    src: '{{ item.path }}'
+    dest: '{{ item.path }}.tinydev-release-original'
+    mode: '0600'
+    owner: root
+    group: root
+    force: false
+  loop: '{{ jb_reconcile_joined_previous_sources }}'
+
+- name: Verify every joined source backup before disabling any file
+  become: true
+  ansible.builtin.stat:
+    path: '{{ item.path }}.tinydev-release-original'
+    checksum_algorithm: sha256
+    follow: false
+  loop: '{{ jb_reconcile_joined_previous_sources }}'
+  register: jb_joined_source_saved
+  failed_when: >-
+    not jb_joined_source_saved.stat.exists or not jb_joined_source_saved.stat.isreg or jb_joined_source_saved.stat.checksum != item.sha256
+
+- name: Disable the exact checksum-reviewed old source definitions
+  become: true
+  ansible.builtin.file:
+    path: '{{ item.path }}'
+    state: absent
+  loop: '{{ jb_reconcile_joined_previous_sources }}'

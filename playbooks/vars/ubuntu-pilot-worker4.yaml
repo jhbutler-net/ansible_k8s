@@ -1,0 +1,23 @@
+---
+# ARM64 pilot #387. Current placement is DaemonSets only; reject unreviewed singleton/temporary-data changes.
+jb_maintenance_host: k8s-worker4
+jb_pilot_architecture: aarch64
+jb_pilot_recovery_path: Physical access and an accepted reimage/reprovision path if the Pi fails to boot.
+jb_worker_noble_containerd: 2.4.2-3~ubuntu.24.04~noble
+jb_pilot_resolute_containerd_package: 2.4.2-1~ubuntu.26.04~resolute
+jb_worker_gvisor_package: '20261102.0'
+jb_worker_gvisor_was_held: false
+jb_containerd_config_sha256: e20a1ea6db30b59fef93608db4fdb303c1b3e8f67b29ae0c46450c872f245840
+jb_kubernetes_keyring: /etc/apt/keyrings/k8s.asc
+jb_joined_keyring_sha256:
+  /etc/apt/keyrings/containerd.asc: 1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570
+  /etc/apt/keyrings/k8s.asc: 7627818cf7bae52f9008c93e8b1f961f53dea11d40891778de216fb1b43be54d
+  /etc/apt/keyrings/gvisor.asc: 757d2ebdf00cdc5661f88443e2bea848d3e2ded0780cbcd2d811be05e0c1d5dd
+jb_cleanup_accepted_downtime: []
+jb_cleanup_accepted_emptydir: []
+jb_cleanup_accepted_emptydir_volumes: []
+jb_cleanup_accepted_ceph_warnings:
+  - AUTH_INSECURE_CLIENT_KEY_TYPE
+  - AUTH_INSECURE_KEYS_ALLOWED
+  - AUTH_INSECURE_KEYS_CREATABLE
+jb_cleanup_verified_restore: k8s-patch-restore-4a58baa4cc
