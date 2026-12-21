@@ -1,0 +1,171 @@
+---
+- name: Resume placement and verification after a completed worker garbage collection
+  hosts: workers
+  serial: 1
+  any_errors_fatal: true
+  vars_files:
+    - vars/k8s.yaml
+    - vars/k8s-patch.yaml
+  vars:
+    jb_maintenance_mode: apply
+    jb_cleanup_report_mode: recovery
+    jb_cleanup_min_free_bytes: 16106127360
+  tasks:
+    - name: Require an owner-approved, still-drained worker
+      ansible.builtin.import_tasks: tasks/maintenance-target.yaml
+
+    - name: Require the original cleanup evidence and reviewed worker policy
+      ansible.builtin.assert:
+        that:
+          - jb_maintenance_mode == 'apply'
+          - jb_cleanup_baseline_path | default('') is match('^/var/tmp/ubuntu-cleanup-baseline-[A-Za-z0-9_-]+/baseline[.]json$')
+          - jb_gc_expected_checksum | default('') is match('^[0-9a-f]{64}$')
+          - jb_cleanup_verified_restore | default('') | length > 0
+          - jb_cleanup_accepted_ceph_warnings is defined
+          - jb_cleanup_accepted_downtime is defined
+          - jb_cleanup_accepted_emptydir is defined
+        fail_msg: Supply the original baseline path, original kubelet config checksum and reviewed worker scope from the completed GC attempt.
+
+    - name: Initialize the local recovery report
+      ansible.builtin.import_tasks: tasks/ubuntu-cleanup-report-init.yaml
+
+    - name: Complete the original cleanup recovery with durable evidence
+      block:
+        - name: Check the original private workload and PVC baseline on the management host
+          become: true
+          delegate_to: '{{ jb_drain_host }}'
+          ansible.builtin.stat:
+            path: '{{ jb_cleanup_baseline_path }}'
+            follow: false
+            checksum_algorithm: sha256
+          register: jb_cleanup_resume_baseline
+          failed_when: >-
+            not jb_cleanup_resume_baseline.stat.exists or not jb_cleanup_resume_baseline.stat.isreg or
+            jb_cleanup_resume_baseline.stat.uid != 0 or jb_cleanup_resume_baseline.stat.mode != '0600' or
+            jb_cleanup_resume_baseline.stat.size == 0
+
+        - name: Verify the original kubelet configuration is already restored
+          become: true
+          ansible.builtin.stat:
+            path: /var/lib/kubelet/config.yaml
+            checksum_algorithm: sha256
+            follow: false
+          register: jb_cleanup_resume_config
+          failed_when: >-
+            not jb_cleanup_resume_config.stat.exists or not jb_cleanup_resume_config.stat.isreg or
+            jb_cleanup_resume_config.stat.checksum != jb_gc_expected_checksum
+
+        - name: Verify no pending kubelet recovery copy remains
+          become: true
+          ansible.builtin.stat:
+            path: /var/lib/kubelet/config.yaml.tinydev-ubuntu-gc-original
+            follow: false
+          register: jb_cleanup_resume_marker
+          failed_when: jb_cleanup_resume_marker.stat.exists
+
+        - name: Read current kubelet and containerd service state
+          ansible.builtin.service_facts:
+
+        - name: Require active kubelet and containerd before returning the worker to scheduling
+          ansible.builtin.assert:
+            that:
+              - ansible_facts.services['kubelet.service'].state == 'running'
+              - ansible_facts.services['containerd.service'].state == 'running'
+            fail_msg: Keep the worker cordoned and triage runtime recovery before resuming placement.
+
+        - name: Report the original baseline and restored configuration evidence
+          ansible.builtin.debug:
+            msg:
+              baseline: '{{ jb_drain_host }}:{{ jb_cleanup_baseline_path }}'
+              baseline_sha256: '{{ jb_cleanup_resume_baseline.stat.checksum }}'
+              kubelet_sha256: '{{ jb_cleanup_resume_config.stat.checksum }}'
+              recovery_copy_exists: '{{ jb_cleanup_resume_marker.stat.exists }}'
+
+        - name: Apply the reviewed worker recovery policy with all cluster checks enabled
+          ansible.builtin.set_fact:
+            jb_k8s_disabled_checks: []
+            jb_k8s_accepted_downtime: '{{ jb_cleanup_accepted_downtime }}'
+            jb_k8s_accepted_emptydir: '{{ jb_cleanup_accepted_emptydir }}'
+            jb_k8s_accepted_ceph_warnings: '{{ jb_cleanup_accepted_ceph_warnings }}'
+            jb_k8s_verified_restore: '{{ jb_cleanup_verified_restore }}'
+            jb_k8s_service_probes: '{{ jb_cleanup_service_probes | default([]) }}'
+
+        - name: Verify the maintenance owner Kubernetes context and target identity
+          ansible.builtin.include_tasks: tasks/ubuntu-cleanup-owner-context.yaml
+          vars:
+            jb_cleanup_context_needs_eviction: false
+
+        - name: Confirm workload, storage, backup and other service health against the original baseline while still cordoned
+          ansible.builtin.include_tasks: tasks/k8s-patch-gate.yaml
+          loop: '{{ jb_k8s_cluster_categories | reject("in", jb_k8s_placement_categories + ["node-state"]) | list }}'
+          loop_control:
+            loop_var: jb_k8s_gate_category
+          vars:
+            jb_k8s_gate_phase: after
+            jb_k8s_gate_node: '{{ inventory_hostname }}'
+            jb_k8s_gate_baseline: '{{ jb_cleanup_baseline_path }}'
+
+        - name: Return the worker to scheduling and verify the original cleanup recovery scope
+          block:
+            - name: Run placement recovery and the original storage and application checks
+              ansible.builtin.include_tasks: tasks/ubuntu-cleanup-placement-recovery.yaml
+          rescue:
+            - name: Keep the worker isolated after incomplete recovery
+              delegate_to: localhost
+              ansible.builtin.command: kubectl --context {{ jb_cleanup_controller_context | quote }} cordon {{ inventory_hostname }}
+              changed_when: true
+
+            - name: Report the failed stage and original baseline
+              ansible.builtin.fail:
+                msg: >-
+                  {{ inventory_hostname }} remains cordoned after {{ ansible_failed_task.name }}.
+                  Failure: {{ ansible_failed_result.msg | default(ansible_failed_result) }}.
+                  Baseline: {{ jb_cleanup_baseline_path }}.
+
+        - name: Read current root capacity after placement and workload recovery
+          ansible.builtin.command: df -B1 --output=source,size,avail /
+          changed_when: false
+          register: jb_cleanup_resume_space
+
+        - name: Record current root free space in the recovery report
+          ansible.builtin.set_fact:
+            jb_cleanup_free_bytes: '{{ jb_cleanup_resume_space.stdout_lines[1].split()[-1] | int }}'
+
+        - name: Require recovered scheduling, verified workloads and release headroom
+          ansible.builtin.assert:
+            that:
+              - jb_cleanup_recovery_completed | default(false) | bool
+              - jb_cleanup_resume_space.stdout_lines[1].split()[-1] | int >= jb_cleanup_min_free_bytes | int
+            success_msg: >-
+              {{ inventory_hostname }} recovery completed; Ready and schedulable with verified workload, storage and root headroom
+              ({{ jb_cleanup_resume_space.stdout_lines[1].split()[-1] }} bytes free).
+            fail_msg: >-
+              Recovery completed: {{ jb_cleanup_recovery_completed | default(false) }}.
+              Current root free space: {{ jb_cleanup_resume_space.stdout_lines[1].split()[-1] }} bytes.
+              The release remains blocked until the capacity and recovery gates pass.
+
+        - name: Record successful resumed cleanup recovery
+          ansible.builtin.set_fact:
+            jb_cleanup_report_outcome: success
+      rescue:
+        - name: Capture the failed recovery task for the operator report
+          ansible.builtin.set_fact:
+            jb_cleanup_report_outcome: failed
+            jb_cleanup_report_failure:
+              task: '{{ ansible_failed_task.name }}'
+              message: '{{ ansible_failed_result.msg | default("Task failed") }}'
+              rc: '{{ ansible_failed_result.rc | default(none) }}'
+              stdout: '{{ ansible_failed_result.stdout_lines | default([]) }}'
+              stderr: '{{ ansible_failed_result.stderr_lines | default([]) }}'
+
+        - name: Preserve the failed recovery outcome
+          ansible.builtin.fail:
+            msg: >-
+              {{ jb_cleanup_report_failure.task }}: {{ jb_cleanup_report_failure.message }}.
+              Review {{ jb_cleanup_report_latest }} for the recovery evidence.
+      always:
+        - name: Save the final resumed recovery report
+          ansible.builtin.include_tasks: tasks/ubuntu-cleanup-report-write.yaml
+          vars:
+            jb_cleanup_report_phase: finished
+            jb_cleanup_report_status: '{{ jb_cleanup_report_outcome | default("incomplete") }}'

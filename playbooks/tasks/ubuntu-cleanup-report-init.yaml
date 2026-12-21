@@ -1,0 +1,43 @@
+---
+- name: Select the operator's local private cleanup report location
+  ansible.builtin.set_fact:
+    jb_cleanup_report_host_dir: >-
+      {{ jb_cleanup_report_root | default(lookup('ansible.builtin.env', 'HOME') ~ '/.local/state/ansible-k8s/ubuntu-cleanup') }}/{{ inventory_hostname }}
+
+- name: Require an absolute local report location
+  ansible.builtin.assert:
+    that: jb_cleanup_report_host_dir.startswith('/')
+
+- name: Create the operator's private per-worker cleanup report directory
+  delegate_to: localhost
+  become: false
+  vars:
+    ansible_remote_tmp: '{{ jb_cleanup_report_local_tmp | default(lookup("ansible.builtin.env", "HOME") ~ "/.ansible/tmp") }}'
+  ansible.builtin.file:
+    path: '{{ jb_cleanup_report_host_dir }}'
+    state: directory
+    mode: '0700'
+  changed_when: false
+
+- name: Allocate a distinct report directory for this cleanup invocation
+  delegate_to: localhost
+  become: false
+  vars:
+    ansible_remote_tmp: '{{ jb_cleanup_report_local_tmp | default(lookup("ansible.builtin.env", "HOME") ~ "/.ansible/tmp") }}'
+  ansible.builtin.tempfile:
+    state: directory
+    path: '{{ jb_cleanup_report_host_dir }}'
+    prefix: '{{ jb_cleanup_report_mode }}-'
+  register: jb_cleanup_report_dir
+  changed_when: false
+
+- name: Record the persistent report and latest report paths
+  ansible.builtin.set_fact:
+    jb_cleanup_report_file: '{{ jb_cleanup_report_dir.path }}/report.json'
+    jb_cleanup_report_latest: '{{ jb_cleanup_report_host_dir }}/latest-{{ jb_cleanup_report_mode }}.json'
+
+- name: Save the initial cleanup report before performing maintenance
+  ansible.builtin.include_tasks: ubuntu-cleanup-report-write.yaml
+  vars:
+    jb_cleanup_report_phase: started
+    jb_cleanup_report_status: running

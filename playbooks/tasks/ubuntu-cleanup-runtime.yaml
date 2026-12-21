@@ -39,6 +39,15 @@
     not jb_gc_saved_config.stat.isreg or
     jb_gc_saved_config.stat.checksum != jb_gc_original_stat.stat.checksum
 
+- name: Refresh the replayable recovery inputs with the exact preserved post-drain kubelet checksum
+  ansible.builtin.include_tasks: ubuntu-cleanup-report-write.yaml
+  vars:
+    jb_cleanup_report_phase: gc-config-saved
+    jb_cleanup_report_status: running
+  when:
+    - jb_cleanup_report_file is defined
+    - jb_cleanup_baseline_path is defined
+
 - name: Run bounded kubelet-native image garbage collection on the drained worker
   block:
     - name: Temporarily adjust only kubelet image GC thresholds

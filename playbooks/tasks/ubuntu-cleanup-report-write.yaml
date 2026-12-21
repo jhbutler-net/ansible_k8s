@@ -1,0 +1,92 @@
+---
+- name: Collect the available cleanup and recovery evidence
+  ansible.builtin.set_fact:
+    jb_cleanup_report_summary:
+      schema_version: 1
+      worker: '{{ inventory_hostname }}'
+      mode: '{{ jb_cleanup_report_mode }}'
+      phase: '{{ jb_cleanup_report_phase }}'
+      status: '{{ jb_cleanup_report_status }}'
+      updated_utc: '{{ now(utc=true, fmt="%Y-%m-%dT%H:%M:%SZ") }}'
+      approval: '{{ jb_maintenance_approval | default("") }}'
+      native_gc_approval: '{{ jb_cleanup_gc_approval | default("") }}'
+      original_baseline_host: '{{ jb_drain_host | default("") }}'
+      original_baseline_path: '{{ jb_cleanup_baseline_path | default("") }}'
+      original_kubelet_sha256: '{{ jb_gc_original_stat.stat.checksum | default(jb_gc_expected_checksum | default("")) }}'
+      restored_kubelet_sha256: '{{ jb_gc_restored_stat.stat.checksum | default(jb_cleanup_resume_config.stat.checksum | default("")) }}'
+      root_and_runtime_before: '{{ jb_cleanup_space_before.stdout_lines | default([]) }}'
+      root_and_runtime_after_online: '{{ jb_cleanup_space_after.stdout_lines | default([]) }}'
+      root_after_native_gc: '{{ jb_gc_space_after.stdout_lines | default([]) }}'
+      root_after_resumed_recovery: '{{ jb_cleanup_resume_space.stdout_lines | default([]) }}'
+      latest_measured_root_free_bytes: >-
+        {{ jb_cleanup_free_bytes | default((jb_cleanup_space_before.stdout_lines[1].split()[-1] | int)
+           if (jb_cleanup_space_before.stdout_lines | default([]) | length > 1) else none) }}
+      recovery_copy_at_inspection: '{{ jb_cleanup_recovery_marker.stat.exists | default(none) }}'
+      recovery_copy_at_resume: '{{ jb_cleanup_resume_marker.stat.exists | default(none) }}'
+      target_root_free_bytes: '{{ jb_cleanup_min_free_bytes | default(none) }}'
+      journal_before: '{{ jb_cleanup_journal_before.stdout | default("") }}'
+      journal_after: '{{ jb_cleanup_journal_after.stdout | default("") }}'
+      apt_cache_before: '{{ jb_cleanup_cache_before.stdout | default("") }}'
+      apt_cache_after: '{{ jb_cleanup_cache_after.stdout | default("") }}'
+      rotated_archive_candidates: '{{ jb_cleanup_log_candidates | default([]) | length }}'
+      rotated_archive_bytes: '{{ jb_cleanup_log_candidates | default([]) | map(attribute="size") | sum }}'
+      removed_rotated_archives: >-
+        {{ jb_cleanup_removed_logs.results | default([]) | selectattr('changed', 'defined') | selectattr('changed') | list | length }}
+      native_gc_required: '{{ jb_cleanup_needs_gc | default(false) }}'
+      native_gc_incomplete: '{{ jb_cleanup_gc_incomplete | default(false) }}'
+      cached_images_before_gc: '{{ jb_gc_objects_before.results[0].stdout_lines | default([]) | length if jb_gc_objects_before is defined else none }}'
+      cached_images_after_gc: '{{ jb_gc_objects_after.results[0].stdout_lines | default([]) | length if jb_gc_objects_after is defined else none }}'
+      placement_and_recovery_completed: '{{ jb_cleanup_recovery_completed | default(false) }}'
+      application_data_before: '{{ jb_cleanup_data_baseline.results | default([]) | map(attribute="stdout_lines", default=[]) | list }}'
+      application_data_after: '{{ jb_cleanup_data_recovered.results | default([]) | map(attribute="stdout_lines", default=[]) | list }}'
+      storage_canary: '{{ jb_cleanup_rbd_result.stdout_lines | default([]) }}'
+      workload_recovery: '{{ jb_cleanup_workload_checks.results | default([]) | map(attribute="stdout_lines", default=[]) | list }}'
+      failure: '{{ jb_cleanup_report_failure | default({}) }}'
+
+- name: Save current cleanup evidence to this invocation and update the easily located latest report
+  delegate_to: localhost
+  become: false
+  vars:
+    ansible_remote_tmp: '{{ jb_cleanup_report_local_tmp | default(lookup("ansible.builtin.env", "HOME") ~ "/.ansible/tmp") }}'
+  ansible.builtin.copy:
+    dest: '{{ item }}'
+    mode: '0600'
+    content: '{{ jb_cleanup_report_summary | to_nice_json }}'
+  loop:
+    - '{{ jb_cleanup_report_file }}'
+    - '{{ jb_cleanup_report_latest }}'
+  changed_when: false
+
+- name: Save replayable recovery inputs before disruption and retain them for the owner
+  delegate_to: localhost
+  become: false
+  vars:
+    ansible_remote_tmp: '{{ jb_cleanup_report_local_tmp | default(lookup("ansible.builtin.env", "HOME") ~ "/.ansible/tmp") }}'
+  ansible.builtin.copy:
+    dest: '{{ item }}'
+    mode: '0600'
+    content: >-
+      {{ {'jb_cleanup_baseline_path': jb_cleanup_report_summary.original_baseline_path,
+          'jb_gc_expected_checksum': jb_cleanup_report_summary.original_kubelet_sha256} | to_nice_json }}
+  loop:
+    - '{{ jb_cleanup_report_dir.path }}/recovery-vars.json'
+    - '{{ jb_cleanup_report_host_dir }}/latest-recovery-vars.json'
+  when:
+    - >-
+      jb_cleanup_report_mode == 'apply' or
+      (jb_cleanup_report_mode == 'recovery' and jb_cleanup_resume_config.stat.checksum | default('') == jb_gc_expected_checksum | default(''))
+    - jb_cleanup_report_summary.original_baseline_path | length > 0
+    - jb_cleanup_report_summary.original_kubelet_sha256 | length > 0
+  changed_when: false
+
+- name: Report the persistent owner evidence location
+  ansible.builtin.debug:
+    msg:
+      worker: '{{ inventory_hostname }}'
+      status: '{{ jb_cleanup_report_status }}'
+      phase: '{{ jb_cleanup_report_phase }}'
+      report: '{{ jb_cleanup_report_file }}'
+      latest_report: '{{ jb_cleanup_report_latest }}'
+      recovery_vars: >-
+        {{ jb_cleanup_report_host_dir ~ '/latest-recovery-vars.json'
+           if (jb_cleanup_report_summary.original_baseline_path | length > 0 and jb_cleanup_report_summary.original_kubelet_sha256 | length > 0) else '' }}
