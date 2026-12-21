@@ -262,7 +262,39 @@ uv run ansible-playbook -i cluster.yaml playbooks/upgrade-ubuntu-joined-worker.y
 For an interrupted older pilot whose saved resume file predates the job-ID checkpoint, supply the verified original `jb_pilot_async_job_id` explicitly. The completion guard checks the original job result before rebooting a pre-activation worker. Recovery does not launch a second release upgrader.
 
 
-Review the report and current cluster readback with Joel before selecting and approving the second architecture pilot.
+### AMD64 pilot: worker7
+
+The worker4 ARM64 pilot completed, including the resumed release job, Linux 7.0.0-1024-raspi, all five package holds, gVisor DNS and RBD recovery tests. All nine nodes returned to Ready and schedulable. For the second pilot, `k8s-worker7` has one Ceph OSD (OSD 1) and no monitor. Its read-only host inspection confirmed the normal Resolute LTS offer, the reviewed Noble pins, the unchanged containerd configuration and 89.4 GiB free on root. The live Ceph, workload, package and capacity checks remain mandatory in owner inspect and apply modes.
+
+The owner accepted the planned singleton interruptions and the reviewed pod-local emptyDir disposal in `vars/ubuntu-pilot-worker7.yaml`, including Codex Triage Bridge session state, Matomo image-initialized web files (database stored separately), and Alertmanager silences/state. Cloudflared and CSI controller replicas are distributed. The recovery path is physical or remote console access and an accepted OS reimage/reprovision that preserves the Ceph OSD disks and identity. The policy requires the original PVC identities and successful Ceph, CNPG, service and storage recovery checks, plus named rollout reports. The playbook also tests the Matomo login page, Grafana database health endpoint and OAuth discovery from the management node before and after the upgrade. All three probes returned HTTP 200 in the read-only preparation check. If placement changes, inspect again and review any additional interruption or temporary-data scope.
+
+From the merged Ansible checkout, run the owner preflight:
+
+```sh
+uv run ansible-playbook -i cluster.yaml playbooks/upgrade-ubuntu-joined-worker.yaml \
+  --limit k8s-worker7 -e @playbooks/vars/ubuntu-pilot-worker7.yaml
+```
+
+Review `~/.local/state/ansible-k8s/ubuntu-cleanup/k8s-worker7/latest-pilot-inspect.json`. Once the inspected evidence is accepted under #387, run the normal one-worker upgrade:
+
+```sh
+uv run ansible-playbook -i cluster.yaml playbooks/upgrade-ubuntu-joined-worker.yaml \
+  --limit k8s-worker7 -e @playbooks/vars/ubuntu-pilot-worker7.yaml \
+  -e jb_pilot_mode=apply \
+  -e jb_maintenance_approval=https://github.com/jhbutler-net/BareMetalK8s/issues/387
+```
+
+For intentional disconnect/resume, add `-e jb_pilot_detach_after_launch=true` to the apply command. Once the original controller has exited and the saved job ID is available, resume with the saved inputs. This attaches to the same release transaction and completes boot and recovery checks:
+
+```sh
+uv run ansible-playbook -i cluster.yaml playbooks/upgrade-ubuntu-joined-worker.yaml \
+  --limit k8s-worker7 -e @playbooks/vars/ubuntu-pilot-worker7.yaml \
+  -e jb_pilot_mode=resume -e jb_pilot_prior_run_stopped=true \
+  -e @"$HOME/.local/state/ansible-k8s/ubuntu-cleanup/k8s-worker7/latest-pilot-resume-vars.json" \
+  -e jb_maintenance_approval=https://github.com/jhbutler-net/BareMetalK8s/issues/387
+```
+
+The final evidence is in `latest-pilot-apply.json` or `latest-pilot-resume.json` for worker7. Require success, actual Resolute/Linux 7.0+, all five holds, gVisor DNS, RBD recovery, original PVC identities, all Ceph OSDs up/in with active+clean PGs, and affected workload recovery. If the node fails to boot, use the console-based recovery path and preserve its existing OSD disks and identity. Review the two pilot outcomes with Joel before authorizing any fleet rollout.
 
 ## Joined workloads and control plane
 
