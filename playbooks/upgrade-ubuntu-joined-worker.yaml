@@ -11,6 +11,10 @@
     - vars/ubuntu-release-upgrade.yaml
     - vars/ubuntu-release-reconcile.yaml
   vars:
+    # Keep the delegated control-plane connection available across host-only work.
+    # Release-job polling overrides these SSH arguments to use fresh connections.
+    ansible_ssh_timeout: 30
+    ansible_ssh_args: '-C -o ControlMaster=auto -o ControlPersist=600s -o ServerAliveInterval=30 -o ServerAliveCountMax=3'
     jb_pilot_mode: inspect
     jb_pilot_detach_after_launch: false
     jb_cleanup_report_mode: 'pilot-{{ jb_pilot_mode }}'
