@@ -23,12 +23,20 @@
         and ansible_facts['hostname'] == inventory_hostname)
         or (inventory_hostname not in groups.get('masters', []) and inventory_hostname not in groups.get('workers', [])
         and not jb_membership.stat.exists)
-    fail_msg: Use the cluster worker inventory or an unjoined host without kubelet credentials. Control-plane operations require a separate handoff.
+        or (jb_maintenance_control_plane | default(false) | bool and jb_control_plane_orchestration | default(false) | bool
+        and inventory_hostname == jb_drain_host
+        and inventory_hostname in groups.get('masters', []) and jb_membership.stat.exists
+        and ansible_facts['hostname'] == inventory_hostname)
+      - not jb_maintenance_control_plane | default(false) | bool or inventory_hostname in groups.get('masters', [])
+    fail_msg: Use one joined worker, an unjoined host, or the separately approved exact control-plane operation.
 
 - name: Require recorded owner approval before applying
   ansible.builtin.assert:
     that:
       - jb_maintenance_approval | default('') | length > 0
+      - >-
+        not jb_maintenance_control_plane | default(false) | bool or
+        (jb_control_plane_approval | default('') | length > 0 and jb_control_plane_checkpoint_path | default('') | length > 0)
     fail_msg: Record the approved revision, exact host, recovery path and availability decisions before applying.
   when: jb_maintenance_mode == 'apply'
 
@@ -66,8 +74,10 @@
     - name: Verify each remaining active pod belongs to a DaemonSet
       ansible.builtin.assert:
         that: >-
-          item.metadata.ownerReferences | default([]) | selectattr('kind', 'equalto', 'DaemonSet') | list | length > 0
-        fail_msg: "Active non-DaemonSet pod still present: {{ item.metadata.namespace }}/{{ item.metadata.name }}"
+          (item.metadata.ownerReferences | default([]) | selectattr('kind', 'equalto', 'DaemonSet') | list | length > 0) or
+          (jb_maintenance_control_plane | default(false) | bool and
+           'kubernetes.io/config.mirror' in item.metadata.annotations | default({}))
+        fail_msg: "Active evictable pod still present: {{ item.metadata.namespace }}/{{ item.metadata.name }}"
       loop: "{{ (jb_node_pods.stdout | from_json)['items'] | rejectattr('status.phase', 'in', ['Succeeded', 'Failed']) | list }}"
       loop_control:
         label: "{{ item.metadata.namespace }}/{{ item.metadata.name }}"

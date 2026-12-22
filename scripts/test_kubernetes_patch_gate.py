@@ -256,6 +256,21 @@ class PatchGateTests(unittest.TestCase):
         self.assertEqual(result["nodes"]["master"]["static_pods"], ["postgres/api"])
         self.assertIsNone(result["nodes"]["master"]["ceph_safe_to_stop"])
 
+    def test_fleet_volume_approval_is_owner_specific(self):
+        selected = pod()
+        config = {"accepted_downtime": ["postgres/Cluster/db"], "accepted_emptydir": ["postgres/Cluster/db"],
+                  "accepted_emptydir_by_owner": {"postgres/Cluster/db": ["scratch"]},
+                  "accepted_hostpath_by_owner": {}}
+        with patch.object(gate, "items", return_value=[]):
+            gate.check_eviction_policy(config, {"worker1"}, [selected], [], [], [cluster()])
+            selected["spec"]["volumes"].append({"name": "shared", "emptyDir": {}})
+            with self.assertRaisesRegex(gate.GateError, "Unreviewed emptyDir volumes"):
+                gate.check_eviction_policy(config, {"worker1"}, [selected], [], [], [cluster()])
+            selected["spec"]["volumes"].pop()
+            selected["spec"]["volumes"].append({"name": "host-storage", "hostPath": {"path": "/data"}})
+            with self.assertRaisesRegex(gate.GateError, "Unreviewed hostPath volumes"):
+                gate.check_eviction_policy(config, {"worker1"}, [selected], [], [], [cluster()])
+
     def test_pdb_match_expressions(self):
         labels = {"role": "primary"}
         self.assertTrue(

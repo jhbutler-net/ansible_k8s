@@ -7,7 +7,7 @@
     - vars/k8s-patch.yaml
   vars:
     jb_ubuntu_report_root: '{{ lookup("ansible.builtin.env", "HOME") }}/.local/state/ansible-k8s/ubuntu-fleet'
-    jb_k8s_accepted_ceph_warnings:
+    jb_ubuntu_fleet_accepted_ceph_warnings:
       - AUTH_INSECURE_CLIENT_KEY_TYPE
       - AUTH_INSECURE_KEYS_ALLOWED
       - AUTH_INSECURE_KEYS_CREATABLE
@@ -21,7 +21,7 @@
       ansible.builtin.script:
         cmd: >-
           {{ (playbook_dir ~ '/../scripts/kubernetes-patch-gate.py') | quote }} placement
-          --config {{ jb_k8s_gate_config | to_json | quote }}
+          --config {{ jb_k8s_gate_config | combine({"accepted_ceph_warnings": jb_ubuntu_fleet_accepted_ceph_warnings}) | to_json | quote }}
         executable: /usr/bin/python3
       register: jb_ubuntu_placement_result
       changed_when: false

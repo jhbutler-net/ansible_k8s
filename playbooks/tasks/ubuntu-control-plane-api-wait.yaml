@@ -1,0 +1,9 @@
+---
+- name: Wait for the single control-plane API to recover after host maintenance
+  become: true
+  ansible.builtin.command: kubectl --kubeconfig=/etc/kubernetes/admin.conf get --raw=/readyz
+  changed_when: false
+  register: jb_control_plane_api_ready
+  until: jb_control_plane_api_ready.rc == 0 and jb_control_plane_api_ready.stdout == 'ok'
+  retries: 60
+  delay: 10

@@ -1,6 +1,6 @@
 ---
-- name: Inspect or execute one owner-approved joined Ubuntu LTS pilot
-  hosts: workers
+- name: Inspect or execute one owner-approved joined Ubuntu LTS stage
+  hosts: masters:workers
   serial: 1
   any_errors_fatal: true
   vars_files:
@@ -20,12 +20,23 @@
     jb_cleanup_report_mode: 'pilot-{{ jb_pilot_mode }}'
     jb_cleanup_min_free_bytes: 16106127360
     jb_cleanup_report_outcome: incomplete
+    jb_maintenance_control_plane: false
+    jb_control_plane_backup_root: '{{ lookup("ansible.builtin.env", "HOME") }}/.local/state/ansible-k8s/ubuntu-control-plane-backup'
+    jb_control_plane_canary_worker: k8s-worker7
+    jb_recovery_canary_node: '{{ jb_control_plane_canary_worker if jb_maintenance_control_plane | bool else inventory_hostname }}'
   tasks:
     - name: Require an exact pilot target, reviewed architecture and host recovery path
       ansible.builtin.assert:
         that:
           - ansible_play_hosts_all | length == 1
           - inventory_hostname == jb_maintenance_host | default('')
+          - >-
+            (jb_maintenance_control_plane | bool and inventory_hostname in groups['masters'] and inventory_hostname == jb_drain_host) or
+            (not jb_maintenance_control_plane | bool and inventory_hostname in groups['workers'])
+          - >-
+            not jb_maintenance_control_plane | bool or
+            (jb_worker_gvisor_package | length == 0 and jb_control_plane_canary_worker in groups['workers'] and
+             (jb_pilot_mode == 'inspect' or jb_control_plane_approval | default('') | length > 0))
           - ansible_facts.hostname == inventory_hostname
           - ansible_facts.distribution_release in (['noble', 'resolute'] if jb_pilot_mode == 'resume' else ['noble'])
           - ansible_facts.architecture == jb_pilot_architecture | default('')
@@ -47,7 +58,11 @@
           - jb_cleanup_verified_restore | default('') | length > 0
           - jb_pilot_mode == 'inspect' or (jb_maintenance_approval | default('') | length > 0 and jb_pilot_recovery_path | default('') | length > 0)
           - not ansible_check_mode
-        fail_msg: Select one approved worker, the exact package and outage policy, and a recorded host recovery path before applying.
+        fail_msg: Select one approved joined node, the exact package and outage policy, and a recorded host recovery path before applying.
+
+    - name: Mark the separately scoped control-plane orchestration
+      ansible.builtin.set_fact:
+        jb_control_plane_orchestration: '{{ jb_maintenance_control_plane | bool }}'
 
     - name: Initialize the private pilot report
       ansible.builtin.import_tasks: tasks/ubuntu-cleanup-report-init.yaml
@@ -59,6 +74,8 @@
             jb_k8s_disabled_checks: []
             jb_k8s_accepted_downtime: '{{ jb_cleanup_accepted_downtime }}'
             jb_k8s_accepted_emptydir: '{{ jb_cleanup_accepted_emptydir }}'
+            jb_k8s_accepted_emptydir_by_owner: '{{ jb_cleanup_accepted_emptydir_by_owner | default(none) }}'
+            jb_k8s_accepted_hostpath_by_owner: '{{ jb_cleanup_accepted_hostpath_by_owner | default(none) }}'
             jb_k8s_accepted_ceph_warnings: '{{ jb_cleanup_accepted_ceph_warnings }}'
             jb_k8s_verified_restore: '{{ jb_cleanup_verified_restore }}'
             jb_k8s_service_probes: '{{ jb_cleanup_service_probes | default([]) }}'
@@ -66,6 +83,10 @@
         - name: Inspect the initial Noble host and cluster before any disruption
           when: jb_pilot_mode != 'resume'
           block:
+            - name: Inspect the protected control-plane configuration and certificate health
+              ansible.builtin.include_tasks: tasks/ubuntu-control-plane-config.yaml
+              when: jb_maintenance_control_plane | bool
+
             - name: Inspect the reviewed worker preparation and existing stable package policy
               ansible.builtin.include_tasks: tasks/ubuntu-worker-preparation.yaml
               vars:
@@ -83,7 +104,8 @@
               ansible.builtin.script:
                 cmd: >-
                   {{ (playbook_dir ~ '/../scripts/ubuntu-joined-source-plan.py') | quote }}
-                  --arch {{ jb_dpkg_arch }} --gvisor-date {{ jb_worker_gvisor_package.split('.')[0] }}
+                  --arch {{ jb_dpkg_arch }}
+                  {{ "--no-gvisor" if jb_maintenance_control_plane | bool else ("--gvisor-date " ~ jb_worker_gvisor_package.split(".")[0]) }}
               changed_when: false
               register: jb_pilot_source_plan
 
@@ -169,6 +191,10 @@
                 jb_cleanup_report_phase: pilot-baseline
                 jb_cleanup_report_status: running
 
+            - name: Create and verify the separately approved control-plane recovery backup before any outage
+              ansible.builtin.include_tasks: tasks/ubuntu-control-plane-backup.yaml
+              when: jb_maintenance_control_plane | bool
+
             - name: Cordon the selected worker using the verified owner admin context
               delegate_to: localhost
               ansible.builtin.command: kubectl --context {{ jb_cleanup_controller_context | quote }} cordon {{ inventory_hostname }}
@@ -191,6 +217,10 @@
               ansible.builtin.include_tasks: tasks/ubuntu-worker-preparation.yaml
               vars:
                 jb_maintenance_mode: apply
+
+            - name: Wait for the API after stable control-plane package preparation
+              ansible.builtin.include_tasks: tasks/ubuntu-control-plane-api-wait.yaml
+              when: jb_maintenance_control_plane | bool
 
             - name: Record the prepared held package checkpoint before the release upgrade
               ansible.builtin.include_tasks: tasks/ubuntu-cleanup-report-write.yaml
@@ -253,6 +283,14 @@
               ansible.builtin.set_fact:
                 jb_pilot_resume_baseline_validated: true
 
+            - name: Validate the original control-plane off-host snapshot and private configuration checkpoint
+              ansible.builtin.include_tasks: tasks/ubuntu-control-plane-resume-checkpoint.yaml
+              when: jb_maintenance_control_plane | bool
+
+            - name: Wait for the API before verifying the interrupted control-plane stage
+              ansible.builtin.include_tasks: tasks/ubuntu-control-plane-api-wait.yaml
+              when: jb_maintenance_control_plane | bool
+
             - name: Verify the selected worker is still cordoned and drained
               ansible.builtin.include_tasks: tasks/maintenance-target.yaml
               vars:
@@ -284,15 +322,24 @@
             - jb_pilot_mode in ['apply', 'resume']
             - not jb_release_detached | default(false) | bool
           block:
+            - name: Wait for the API after boot before reconciling the control-plane runtime
+              ansible.builtin.include_tasks: tasks/ubuntu-control-plane-api-wait.yaml
+              when: jb_maintenance_control_plane | bool
+
             - name: Reconcile reviewed signed sources, Resolute containerd and the pinned gVisor release
               ansible.builtin.include_tasks: tasks/ubuntu-release-reconcile.yaml
               vars:
                 jb_maintenance_mode: apply
-                jb_reconcile_joined_worker: true
+                jb_reconcile_joined_worker: "{{ not jb_maintenance_control_plane | bool }}"
+                jb_reconcile_joined_control_plane: "{{ jb_maintenance_control_plane | bool }}"
                 ansible_python_interpreter: /usr/bin/python3
                 jb_noble_containerd_package: '{{ jb_worker_noble_containerd }}'
                 jb_containerd_package: '{{ jb_pilot_resolute_containerd_package }}'
                 jb_release_gvisor_package: '{{ jb_worker_gvisor_package }}'
+
+            - name: Wait for the control-plane API after reconciling containerd
+              ansible.builtin.include_tasks: tasks/ubuntu-control-plane-api-wait.yaml
+              when: jb_maintenance_control_plane | bool
 
             - name: Verify release, kernel, held package versions, runtime and Ready while still cordoned
               ansible.builtin.include_tasks: tasks/ubuntu-release-upgrade.yaml
@@ -301,6 +348,10 @@
                 ansible_python_interpreter: /usr/bin/python3
                 jb_containerd_package: '{{ jb_pilot_resolute_containerd_package }}'
                 jb_release_gvisor_package: '{{ jb_worker_gvisor_package }}'
+
+            - name: Verify original control-plane static manifests, configuration, API and certificates before uncordon
+              ansible.builtin.include_tasks: tasks/ubuntu-control-plane-config.yaml
+              when: jb_maintenance_control_plane | bool
 
             - name: Save verified release and runtime evidence before returning to scheduling
               ansible.builtin.include_tasks: tasks/ubuntu-cleanup-report-write.yaml

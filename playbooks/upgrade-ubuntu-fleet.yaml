@@ -1,0 +1,38 @@
+---
+- name: Inspect or execute the approved Ubuntu fleet in strict serial order
+  hosts: localhost
+  gather_facts: false
+  connection: local
+  vars:
+    jb_fleet_mode: inspect
+    jb_fleet_prior_run_stopped: false
+    jb_fleet_report_root: '{{ lookup("ansible.builtin.env", "HOME") }}/.local/state/ansible-k8s/ubuntu-fleet/rollout'
+  tasks:
+    - name: Require an explicit approved fleet and separate control-plane outage scope for execution
+      ansible.builtin.assert:
+        that:
+          - jb_fleet_mode in ['inspect', 'apply', 'resume']
+          - not ansible_check_mode
+          - jb_fleet_mode == 'inspect' or jb_maintenance_approval | default('') | length > 0
+          - jb_fleet_mode == 'inspect' or jb_control_plane_approval | default('') | length > 0
+          - jb_fleet_mode != 'resume' or jb_fleet_prior_run_stopped | bool
+
+    - name: Report the persistent fleet progress and stage log directory
+      ansible.builtin.debug:
+        msg: '{{ jb_fleet_report_root }} (latest-inspect.json or latest-rollout.json, plus per-stage logs)'
+
+    - name: Run each approved stage through the existing one-host Ansible entrypoint and stop on incomplete recovery
+      ansible.builtin.command:
+        argv: >-
+          {{ ['uv', 'run', 'python', playbook_dir ~ '/../scripts/ubuntu-fleet-rollout.py',
+              '--scope', playbook_dir ~ '/vars/ubuntu-fleet-rollout.yaml', '--mode', jb_fleet_mode,
+              '--approval', jb_maintenance_approval | default(''), '--control-plane-approval', jb_control_plane_approval | default(''),
+              '--context', jb_cleanup_controller_context | default(''), '--state-root', jb_fleet_report_root] +
+             (['--prior-run-stopped'] if jb_fleet_prior_run_stopped | bool else []) }}
+        chdir: '{{ playbook_dir | dirname }}'
+      changed_when: jb_fleet_mode != 'inspect'
+      register: jb_fleet_execution
+
+    - name: Report completed fleet stage results
+      ansible.builtin.debug:
+        var: jb_fleet_execution.stdout_lines

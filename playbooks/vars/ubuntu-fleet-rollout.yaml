@@ -1,0 +1,426 @@
+---
+# #389: Joel approved fleet-wide downtime and listed temporary volume disposal, and a separate
+# control-plane outage with an off-host verified recovery snapshot. From owner audit 2026-12-22 01:41 UTC.
+jb_fleet_order:
+  - k8s-worker1
+  - k8s-worker2
+  - k8s-worker3
+  - k8s-worker5
+  - k8s-worker6
+  - k8s-worker8
+  - k8s-master-amd
+jb_fleet_common:
+  jb_worker_noble_containerd: 2.4.2-3~ubuntu.24.04~noble
+  jb_pilot_resolute_containerd_package: 2.4.2-1~ubuntu.26.04~resolute
+  jb_worker_gvisor_was_held: false
+  jb_kubernetes_keyring: /etc/apt/keyrings/k8s.asc
+  jb_cleanup_accepted_ceph_warnings:
+    - AUTH_INSECURE_CLIENT_KEY_TYPE
+    - AUTH_INSECURE_KEYS_ALLOWED
+    - AUTH_INSECURE_KEYS_CREATABLE
+  jb_cleanup_verified_restore: k8s-patch-restore-4a58baa4cc
+  jb_cleanup_service_probes:
+    - - curl
+      - --fail
+      - --silent
+      - --show-error
+      - --max-time
+      - '20'
+      - --resolve
+      - matomo.jhbutler.info:443:192.168.86.1
+      - --output
+      - /dev/null
+      - https://matomo.jhbutler.info/index.php?module=Login
+    - - curl
+      - --fail
+      - --silent
+      - --show-error
+      - --max-time
+      - '20'
+      - --resolve
+      - grafana.jhbutler.info:443:192.168.86.1
+      - https://grafana.jhbutler.info/api/health
+    - - curl
+      - --fail
+      - --silent
+      - --show-error
+      - --max-time
+      - '20'
+      - --resolve
+      - auth.tinydev.build:443:192.168.86.3
+      - https://auth.tinydev.build/.well-known/openid-configuration
+jb_fleet_worker_policy:
+  jb_worker_gvisor_package: '20261102.0'
+  jb_pilot_recovery_path: Physical access, or remote console where available, and accepted OS reimage/reprovision preserving existing
+    persistent data and Ceph monitor/OSD disks and identities.
+  jb_cleanup_accepted_downtime:
+    - argo-workflows/Deployment/argo-workflows-server
+    - argo-workflows/Deployment/argo-workflows-workflow-controller
+    - argocd/Deployment/argocd-applicationset-controller
+    - argocd/Deployment/argocd-redis
+    - argocd/Deployment/argocd-repo-server
+    - argocd/Deployment/argocd-server
+    - argocd/StatefulSet/argocd-application-controller
+    - cert-manager/Deployment/cert-manager
+    - cert-manager/Deployment/cert-manager-cainjector
+    - cert-manager/Deployment/cert-manager-webhook
+    - cnpg-system/Deployment/cnpg-cloudnative-pg
+    - codex-triage-bridge/Deployment/codex-triage-bridge
+    - default/Deployment/nfs-subdir-external-provisioner
+    - external-secrets/Deployment/external-secrets
+    - external-secrets/Deployment/external-secrets-cert-controller
+    - external-secrets/Deployment/external-secrets-webhook
+    - gateway/Deployment/routing-test
+    - hermes-agent/StatefulSet/hermes-agent
+    - hermes-playground/Deployment/emdash
+    - hermes-playground/Deployment/nginx-works
+    - job-scraper/Cluster/job-scraper-postgres
+    - kube-system/Deployment/hubble-relay
+    - kube-system/Deployment/hubble-ui
+    - mariadb/StatefulSet/mariadb
+    - matomo/Deployment/matomo
+    - monitoring/Deployment/grafana
+    - monitoring/Deployment/grafana-mcp
+    - monitoring/Deployment/grafana-mcp-streamable-http
+    - monitoring/Deployment/grafana-mcp-streamable-http-local
+    - monitoring/Deployment/grafana-mp
+    - monitoring/Deployment/loki-gateway
+    - monitoring/Deployment/prometheus-kube-kube-prome-operator
+    - monitoring/Deployment/prometheus-kube-kube-state-metrics
+    - monitoring/StatefulSet/alertmanager-prometheus-kube-kube-prome-alertmanager
+    - monitoring/StatefulSet/loki
+    - monitoring/StatefulSet/loki-chunks-cache
+    - monitoring/StatefulSet/loki-results-cache
+    - monitoring/StatefulSet/prometheus-prometheus-kube-kube-prome-prometheus
+    - nginx-test/StatefulSet/sandbox
+    - onepassword-connect/Deployment/onepassword-connect
+    - playground-iv/Deployment/chat-agent
+    - postgres/Cluster/postgres-argo
+    - postgres/Cluster/postgres-grafana
+    - rag-service-ns/Cluster/postgres-rag
+    - rook-ceph/Deployment/ceph-csi-controller-manager
+    - rook-ceph/Deployment/rook-ceph-crashcollector-k8s-worker3
+    - rook-ceph/Deployment/rook-ceph-crashcollector-k8s-worker6
+    - rook-ceph/Deployment/rook-ceph-crashcollector-k8s-worker8
+    - rook-ceph/Deployment/rook-ceph-exporter-k8s-worker3
+    - rook-ceph/Deployment/rook-ceph-exporter-k8s-worker6
+    - rook-ceph/Deployment/rook-ceph-exporter-k8s-worker8
+    - rook-ceph/Deployment/rook-ceph-mgr-a
+    - rook-ceph/Deployment/rook-ceph-mon-j
+    - rook-ceph/Deployment/rook-ceph-mon-k
+    - rook-ceph/Deployment/rook-ceph-mon-l
+    - rook-ceph/Deployment/rook-ceph-operator
+    - rook-ceph/Deployment/rook-ceph-osd-0
+    - rook-ceph/Deployment/rook-ceph-osd-2
+    - rook-ceph/Deployment/rook-ceph-rgw-rook-ceph-store-a
+    - rook-ceph/Deployment/rook-ceph-tools
+    - studio-booking-preview/Cluster/studio-preview-db
+    - studio-booking-preview/Deployment/studio-booking-ui
+    - studio-booking-restore-20261221a/Cluster/studio-preview-db
+    - tinydev-auth/Cluster/oauth-db
+    - tinydev-auth/Deployment/oauth-provider
+    - velero/Deployment/velero
+    - wikijs/Deployment/wikijs
+  jb_cleanup_accepted_emptydir:
+    - argo-workflows/Deployment/argo-workflows-server
+    - argocd/Deployment/argocd-applicationset-controller
+    - argocd/Deployment/argocd-repo-server
+    - argocd/Deployment/argocd-server
+    - argocd/StatefulSet/argocd-application-controller
+    - cnpg-system/Deployment/cnpg-cloudnative-pg
+    - codex-triage-bridge/Deployment/codex-triage-bridge
+    - gateway/Deployment/cloudflared-tinydev
+    - hermes-agent/StatefulSet/hermes-agent
+    - job-scraper/Cluster/job-scraper-postgres
+    - kube-system/Deployment/hubble-relay
+    - kube-system/Deployment/hubble-ui
+    - matomo/Deployment/matomo
+    - monitoring/Deployment/grafana
+    - monitoring/Deployment/loki-gateway
+    - monitoring/StatefulSet/alertmanager-prometheus-kube-kube-prome-alertmanager
+    - monitoring/StatefulSet/loki
+    - monitoring/StatefulSet/prometheus-prometheus-kube-kube-prome-prometheus
+    - onepassword-connect/Deployment/onepassword-connect
+    - postgres/Cluster/postgres-argo
+    - postgres/Cluster/postgres-grafana
+    - rag-service-ns/Cluster/postgres-rag
+    - rook-ceph/Deployment/rook-ceph-mgr-a
+    - rook-ceph/Deployment/rook-ceph-operator
+    - rook-ceph/Deployment/rook-ceph-rgw-rook-ceph-store-a
+    - rook-ceph/Deployment/rook-ceph-tools
+    - rook-ceph/Deployment/rook-ceph.cephfs.csi.ceph.com-ctrlplugin
+    - rook-ceph/Deployment/rook-ceph.rbd.csi.ceph.com-ctrlplugin
+    - studio-booking-preview/Cluster/studio-preview-db
+    - studio-booking-restore-20261221a/Cluster/studio-preview-db
+    - tinydev-auth/Cluster/oauth-db
+    - tinydev-auth/Deployment/oauth-provider
+    - velero/Deployment/velero
+  jb_cleanup_accepted_emptydir_volumes:
+    - alertmanager-prometheus-kube-kube-prome-alertmanager-db
+    - argocd-application-controller-tmp
+    - argocd-home
+    - auth-state
+    - ceph-config
+    - ceph-daemon-data
+    - config-out
+    - default-config-dir
+    - docker-entrypoint-d-override
+    - gpg-keyring
+    - helm-working-dir
+    - keys-tmp-dir
+    - matomo-data
+    - nginx-cache
+    - nginx-run
+    - plugins
+    - plugins-home
+    - prometheus-prometheus-kube-kube-prome-prometheus-db
+    - rook-config
+    - run
+    - sc-rules-volume
+    - scratch
+    - scratch-data
+    - search
+    - shared-data
+    - shm
+    - socket-dir
+    - studio-cache
+    - tmp
+    - tmp-dir
+    - tmp-volume
+    - var-files
+    - workspace
+  jb_cleanup_accepted_emptydir_by_owner:
+    argo-workflows/Deployment/argo-workflows-server:
+      - tmp
+    argocd/Deployment/argocd-applicationset-controller:
+      - gpg-keyring
+      - tmp
+    argocd/Deployment/argocd-repo-server:
+      - gpg-keyring
+      - helm-working-dir
+      - plugins
+      - tmp
+      - var-files
+    argocd/Deployment/argocd-server:
+      - plugins-home
+      - tmp
+    argocd/StatefulSet/argocd-application-controller:
+      - argocd-application-controller-tmp
+      - argocd-home
+    cnpg-system/Deployment/cnpg-cloudnative-pg:
+      - scratch-data
+    codex-triage-bridge/Deployment/codex-triage-bridge:
+      - auth-state
+      - tmp
+      - workspace
+    gateway/Deployment/cloudflared-tinydev:
+      - tmp
+    hermes-agent/StatefulSet/hermes-agent:
+      - nginx-cache
+      - nginx-run
+      - run
+      - studio-cache
+      - tmp
+    job-scraper/Cluster/job-scraper-postgres:
+      - scratch-data
+      - shm
+    kube-system/Deployment/hubble-relay:
+      - tmp-volume
+    kube-system/Deployment/hubble-ui:
+      - tmp-dir
+    matomo/Deployment/matomo:
+      - matomo-data
+    monitoring/Deployment/grafana:
+      - search
+    monitoring/Deployment/loki-gateway:
+      - docker-entrypoint-d-override
+      - tmp
+    monitoring/StatefulSet/alertmanager-prometheus-kube-kube-prome-alertmanager:
+      - alertmanager-prometheus-kube-kube-prome-alertmanager-db
+      - config-out
+    monitoring/StatefulSet/loki:
+      - sc-rules-volume
+      - tmp
+    monitoring/StatefulSet/prometheus-prometheus-kube-kube-prome-prometheus:
+      - config-out
+      - prometheus-prometheus-kube-kube-prome-prometheus-db
+    onepassword-connect/Deployment/onepassword-connect:
+      - shared-data
+    postgres/Cluster/postgres-argo:
+      - scratch-data
+      - shm
+    postgres/Cluster/postgres-grafana:
+      - scratch-data
+      - shm
+    rag-service-ns/Cluster/postgres-rag:
+      - scratch-data
+      - shm
+    rook-ceph/Deployment/rook-ceph-mgr-a:
+      - ceph-daemon-data
+    rook-ceph/Deployment/rook-ceph-operator:
+      - default-config-dir
+      - rook-config
+    rook-ceph/Deployment/rook-ceph-rgw-rook-ceph-store-a:
+      - ceph-daemon-data
+    rook-ceph/Deployment/rook-ceph-tools:
+      - ceph-config
+    rook-ceph/Deployment/rook-ceph.cephfs.csi.ceph.com-ctrlplugin:
+      - keys-tmp-dir
+      - socket-dir
+    rook-ceph/Deployment/rook-ceph.rbd.csi.ceph.com-ctrlplugin:
+      - keys-tmp-dir
+      - socket-dir
+    studio-booking-preview/Cluster/studio-preview-db:
+      - scratch-data
+      - shm
+    studio-booking-restore-20261221a/Cluster/studio-preview-db:
+      - scratch-data
+      - shm
+    tinydev-auth/Cluster/oauth-db:
+      - scratch-data
+      - shm
+    tinydev-auth/Deployment/oauth-provider:
+      - tmp
+    velero/Deployment/velero:
+      - plugins
+      - scratch
+  jb_cleanup_accepted_hostpath_by_owner:
+    rook-ceph/Deployment/rook-ceph-crashcollector-k8s-worker3:
+      - ceph-daemons-sock-dir
+      - rook-ceph-crash
+      - rook-ceph-log
+    rook-ceph/Deployment/rook-ceph-crashcollector-k8s-worker6:
+      - ceph-daemons-sock-dir
+      - rook-ceph-crash
+      - rook-ceph-log
+    rook-ceph/Deployment/rook-ceph-crashcollector-k8s-worker8:
+      - ceph-daemons-sock-dir
+      - rook-ceph-crash
+      - rook-ceph-log
+    rook-ceph/Deployment/rook-ceph-exporter-k8s-worker3:
+      - ceph-daemons-sock-dir
+      - rook-ceph-crash
+      - rook-ceph-log
+    rook-ceph/Deployment/rook-ceph-exporter-k8s-worker6:
+      - ceph-daemons-sock-dir
+      - rook-ceph-crash
+      - rook-ceph-log
+    rook-ceph/Deployment/rook-ceph-exporter-k8s-worker8:
+      - ceph-daemons-sock-dir
+      - rook-ceph-crash
+      - rook-ceph-log
+    rook-ceph/Deployment/rook-ceph-mgr-a:
+      - ceph-daemons-sock-dir
+      - rook-ceph-crash
+      - rook-ceph-log
+    rook-ceph/Deployment/rook-ceph-mon-j:
+      - ceph-daemon-data
+      - ceph-daemons-sock-dir
+      - rook-ceph-crash
+      - rook-ceph-log
+    rook-ceph/Deployment/rook-ceph-mon-k:
+      - ceph-daemon-data
+      - ceph-daemons-sock-dir
+      - rook-ceph-crash
+      - rook-ceph-log
+    rook-ceph/Deployment/rook-ceph-mon-l:
+      - ceph-daemon-data
+      - ceph-daemons-sock-dir
+      - rook-ceph-crash
+      - rook-ceph-log
+    rook-ceph/Deployment/rook-ceph-osd-0:
+      - activate-osd
+      - ceph-daemons-sock-dir
+      - devices
+      - rook-ceph-crash
+      - rook-ceph-log
+      - rook-data
+      - run-udev
+      - udev
+    rook-ceph/Deployment/rook-ceph-osd-2:
+      - activate-osd
+      - ceph-daemons-sock-dir
+      - devices
+      - rook-ceph-crash
+      - rook-ceph-log
+      - rook-data
+      - run-udev
+      - udev
+    rook-ceph/Deployment/rook-ceph-rgw-rook-ceph-store-a:
+      - ceph-daemons-sock-dir
+      - rook-ceph-crash
+      - rook-ceph-log
+    rook-ceph/Deployment/rook-ceph.cephfs.csi.ceph.com-ctrlplugin:
+      - host-dev
+      - host-sys
+      - lib-modules
+    rook-ceph/Deployment/rook-ceph.rbd.csi.ceph.com-ctrlplugin:
+      - host-dev
+      - host-sys
+      - lib-modules
+jb_fleet_control_plane_policy:
+  jb_maintenance_control_plane: true
+  jb_worker_gvisor_package: ''
+  jb_pilot_recovery_path: Physical or remote console access and accepted OS reimage/reprovision preserving/restoring
+    existing etcd, PKI and machine identity; planned API and control-plane outage with fresh verified off-host backup.
+  jb_cleanup_accepted_downtime: []
+  jb_cleanup_accepted_emptydir: []
+  jb_cleanup_accepted_emptydir_volumes: []
+  jb_cleanup_accepted_emptydir_by_owner: {}
+  jb_cleanup_accepted_hostpath_by_owner: {}
+jb_fleet_stage_vars:
+  k8s-worker1:
+    jb_maintenance_host: k8s-worker1
+    jb_pilot_architecture: aarch64
+    jb_containerd_config_sha256: e20a1ea6db30b59fef93608db4fdb303c1b3e8f67b29ae0c46450c872f245840
+    jb_joined_keyring_sha256:
+      /etc/apt/keyrings/containerd.asc: 1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570
+      /etc/apt/keyrings/gvisor.asc: 757d2ebdf00cdc5661f88443e2bea848d3e2ded0780cbcd2d811be05e0c1d5dd
+      /etc/apt/keyrings/k8s.asc: 7627818cf7bae52f9008c93e8b1f961f53dea11d40891778de216fb1b43be54d
+  k8s-worker2:
+    jb_maintenance_host: k8s-worker2
+    jb_pilot_architecture: aarch64
+    jb_containerd_config_sha256: e20a1ea6db30b59fef93608db4fdb303c1b3e8f67b29ae0c46450c872f245840
+    jb_joined_keyring_sha256:
+      /etc/apt/keyrings/containerd.asc: 1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570
+      /etc/apt/keyrings/gvisor.asc: 757d2ebdf00cdc5661f88443e2bea848d3e2ded0780cbcd2d811be05e0c1d5dd
+      /etc/apt/keyrings/k8s.asc: 7627818cf7bae52f9008c93e8b1f961f53dea11d40891778de216fb1b43be54d
+  k8s-worker3:
+    jb_maintenance_host: k8s-worker3
+    jb_pilot_architecture: aarch64
+    jb_containerd_config_sha256: e20a1ea6db30b59fef93608db4fdb303c1b3e8f67b29ae0c46450c872f245840
+    jb_joined_keyring_sha256:
+      /etc/apt/keyrings/containerd.asc: 1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570
+      /etc/apt/keyrings/gvisor.asc: 757d2ebdf00cdc5661f88443e2bea848d3e2ded0780cbcd2d811be05e0c1d5dd
+      /etc/apt/keyrings/k8s.asc: 7627818cf7bae52f9008c93e8b1f961f53dea11d40891778de216fb1b43be54d
+  k8s-worker5:
+    jb_maintenance_host: k8s-worker5
+    jb_pilot_architecture: aarch64
+    jb_containerd_config_sha256: e20a1ea6db30b59fef93608db4fdb303c1b3e8f67b29ae0c46450c872f245840
+    jb_joined_keyring_sha256:
+      /etc/apt/keyrings/containerd.asc: 1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570
+      /etc/apt/keyrings/gvisor.asc: 757d2ebdf00cdc5661f88443e2bea848d3e2ded0780cbcd2d811be05e0c1d5dd
+      /etc/apt/keyrings/k8s.asc: 7627818cf7bae52f9008c93e8b1f961f53dea11d40891778de216fb1b43be54d
+  k8s-worker6:
+    jb_maintenance_host: k8s-worker6
+    jb_pilot_architecture: x86_64
+    jb_containerd_config_sha256: 01239ed4d791aaebe370189a9e9a2cd6f54cf4abe8ef342265e902abf1bb67af
+    jb_joined_keyring_sha256:
+      /etc/apt/keyrings/containerd.asc: 1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570
+      /etc/apt/keyrings/gvisor.asc: 757d2ebdf00cdc5661f88443e2bea848d3e2ded0780cbcd2d811be05e0c1d5dd
+      /etc/apt/keyrings/k8s.asc: 7627818cf7bae52f9008c93e8b1f961f53dea11d40891778de216fb1b43be54d
+  k8s-worker8:
+    jb_maintenance_host: k8s-worker8
+    jb_pilot_architecture: x86_64
+    jb_containerd_config_sha256: 01239ed4d791aaebe370189a9e9a2cd6f54cf4abe8ef342265e902abf1bb67af
+    jb_joined_keyring_sha256:
+      /etc/apt/keyrings/containerd.asc: 1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570
+      /etc/apt/keyrings/gvisor.asc: 757d2ebdf00cdc5661f88443e2bea848d3e2ded0780cbcd2d811be05e0c1d5dd
+      /etc/apt/keyrings/k8s.asc: 7627818cf7bae52f9008c93e8b1f961f53dea11d40891778de216fb1b43be54d
+  k8s-master-amd:
+    jb_maintenance_host: k8s-master-amd
+    jb_pilot_architecture: x86_64
+    jb_containerd_config_sha256: 8d1c0da3d3bad42281e794d82cdda360a57a0c9a8076b2bc25e2c737597bb703
+    jb_joined_keyring_sha256:
+      /etc/apt/keyrings/containerd.asc: 1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570
+      /etc/apt/keyrings/k8s.asc: 7627818cf7bae52f9008c93e8b1f961f53dea11d40891778de216fb1b43be54d

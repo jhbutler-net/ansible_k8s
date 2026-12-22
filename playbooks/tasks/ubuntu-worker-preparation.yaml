@@ -75,6 +75,7 @@
   when:
     - jb_cleanup_apply | bool
     - jb_cleanup_free_bytes | int < jb_cleanup_min_free_bytes | int
+    - not jb_maintenance_control_plane | default(false) | bool
 
 - name: Require the release capacity threshold after cleanup
   ansible.builtin.assert:

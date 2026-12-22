@@ -339,7 +339,41 @@ uv run ansible-playbook -i cluster.yaml playbooks/inspect-ubuntu-fleet.yaml --li
 
 The audit writes the complete host reports to `~/.local/state/ansible-k8s/ubuntu-fleet/<host>/latest-inspect.json`, AMD64 EFI reports to `~/.local/state/ansible-k8s/ubuntu-efi/<host>/latest-inspect.json`, and the current ordinary-pod owners, per-node ready replica distribution, PVC/emptyDir/hostPath references, PDB blockers, aggregate capacity and Ceph safe-to-stop results to `~/.local/state/ansible-k8s/ubuntu-fleet/latest-placement.json`. A reported blocker or stale/missing host report requires review. The report is a snapshot, so re-run the placement check before selecting the next worker and the exact joined worker inspect/apply immediately before disruption.
 
-Worker1 was the lowest-disruption candidate after both pilots, with only active DaemonSets observed. Worker2 hosted Matomo; worker3 hosts one Ceph monitor and 1Password Connect; worker5 hosts the ESO webhook/cert controller and several singletons; workers6 and 8 host both monitors/OSDs and concentrated workloads. Recheck all placements after each drain. The exact per-worker availability, emptyDir, package/keyring/config and recovery policy must be reviewed before invoking the existing one-worker upgrade. Do not use the control-plane outage as a normal worker stage. Keep Cilium, ESO, KSM, Kubernetes 1.36.8, gVisor and Ceph/CSI recovery gates active throughout.
+The full owner audit on 22 December confirmed all seven outstanding hosts offer the normal 26.04.1 release, all are stable-source Noble with clean package configuration, exact Kubernetes and runtime pins, and at least 15 GiB root headroom. All four remaining Pi workers meet the minimum EEPROM date; the AMD64 control plane and workers6/8 have valid current EFI installation selections. Worker4's Resolute firmware package offers a newer EEPROM, suitable for a separate approved firmware maintenance window. All workers met aggregate request headroom and Ceph safe-to-stop in the placement report. Its initial Ceph-health result incorrectly omitted the three accepted CephX warnings; the corrected audit config passes the reviewed warning allowance explicitly and continues to block any new warning. Re-run the full health gate in each worker preflight.
+
+Joel confirmed physical access and an accepted OS reimage/reprovision path for all workers irrespective of architecture, preserving persistent data and the existing Ceph monitor and OSD disks and identities. Worker6 and worker8 also have accepted remote console where available. This approval covers recovery planning; every stage still requires its reviewed workload, temporary data and capacity scope. The single control plane's recovery and outage are separately reviewed.
+
+Worker1 is the first remaining worker, with 18.82 GiB root headroom, current EEPROM and only active DaemonSets at the audit. Worker2 hosted Matomo; worker3 hosts one Ceph monitor and 1Password Connect; worker5 hosts the ESO webhook/cert controller and several singletons; workers6 and 8 host both monitors/OSDs and concentrated workloads. Recheck all placements after each drain. The exact per-worker availability, emptyDir, package/keyring/config and recovery policy must be reviewed before invoking the existing one-worker upgrade. Keep Cilium, ESO, KSM, Kubernetes 1.36.8, gVisor and Ceph/CSI recovery gates active throughout.
+
+The approved fleet-wide interruption list, owner-specific emptyDir and hostPath allowances, host-specific runtime hashes and recovery policy are in `playbooks/vars/ubuntu-fleet-rollout.yaml`. Joel accepted the reviewed singleton interruptions and transient storage disposal for the serial rollout, including Prometheus historical metrics and Alertmanager state. Unknown outage owners, new temporary/hostPath volumes, blocked PDBs, unknown controllers, active Velero operations or failed capacity/health checks stop the stage. PVCs and Ceph disks remain protected. Each single-host stage reruns the full preflight and must verify recovery before the fleet controller starts the next host. The approved sequence is worker1, worker2, worker3, worker5, worker6, worker8, then the separately approved `k8s-master-amd` outage.
+
+From the merged, reviewed checkout, run the complete scope inspection (no disruptive actions):
+
+```sh
+uv run ansible-playbook -i cluster.yaml playbooks/upgrade-ubuntu-fleet.yaml
+```
+
+Review the saved inspection, then apply the entire ordered rollout with one owner approval reference for the fleet and the separately approved control-plane outage:
+
+```sh
+uv run ansible-playbook -i cluster.yaml playbooks/upgrade-ubuntu-fleet.yaml \
+  -e jb_fleet_mode=apply \
+  -e jb_maintenance_approval=https://github.com/jhbutler-net/BareMetalK8s/issues/389 \
+  -e jb_control_plane_approval=https://github.com/jhbutler-net/BareMetalK8s/issues/389
+```
+
+The controller records a private `~/.local/state/ansible-k8s/ubuntu-fleet/rollout/latest-inspect.json` or `latest-rollout.json`, logs for each exact single-host Ansible invocation and per-stage replayable inputs. It stops even if the child Ansible exit is zero when a release job has detached or its completion evidence is incomplete. Restore SSH authorization and resolve the reported blocker; after the previous controller and child have exited, attach to the saved fleet run:
+
+```sh
+uv run ansible-playbook -i cluster.yaml playbooks/upgrade-ubuntu-fleet.yaml \
+  -e jb_fleet_mode=resume -e jb_fleet_prior_run_stopped=true \
+  -e jb_maintenance_approval=https://github.com/jhbutler-net/BareMetalK8s/issues/389 \
+  -e jb_control_plane_approval=https://github.com/jhbutler-net/BareMetalK8s/issues/389
+```
+
+Resume uses the original approved scope and saved job/baseline inputs. Completed stages are retained and only a verified unfinished stage may continue. If an original release job returned a nonzero terminal exit requiring a targeted repair, or a host was cordoned before its job ID was saved, the controller stops for reviewed recovery. Use the saved stage vars and report to run the specific known recovery, retaining the original fleet run ID; then resume the fleet. A successful manual recovery is adopted only after verifying its matching report and live node. Do not start another release transaction or remove an existing cordon on an uncertain host. No per-worker PRs or owner approval prompts are required for the reviewed scope. Changes beyond that scope require review.
+
+The control-plane stage uses the same host package/source workflow without gVisor and an explicit separate authorization. It verifies the current kubeadm config and certificate validity, static manifests, API audiences, issuer, local etcd and disabled kube-proxy; captures the original workload baseline and a fresh checksum-verified off-host etcd snapshot with offline restore validation and protected host/PKI archive under `~/.local/state/ansible-k8s/ubuntu-control-plane-backup`; then cordons and evicts ordinary pods before host maintenance. The original static configuration and API/etcd recovery must be verified before uncordoning. Targeted gVisor and RBD canaries use the already recovered worker7. All nine node versions, Ready and schedulability are rechecked at the end; final owner fleet acceptance includes the fresh control-plane backup, workload/storage evidence, and a successful scheduled Velero backup after the rollout.
 
 ## Joined workloads and control plane
 

@@ -107,9 +107,12 @@ def validate_deb822(text, spec):
 
 
 def plan(root, arch, gvisor_date):
-    if not re.fullmatch(r"[0-9]{8}", gvisor_date):
+    if gvisor_date is not None and not re.fullmatch(r"[0-9]{8}", gvisor_date):
         raise ValueError("Require a reviewed gVisor release date")
     specs = source_specs(arch, gvisor_date)
+    # The master has no gVisor repository or package. Refuse an unexpected one.
+    if gvisor_date is None:
+        specs.pop("gvisor")
     apt = root / "etc/apt"
     source_dir = apt / "sources.list.d"
     files = sorted(source_dir.glob("*.list")) + sorted(source_dir.glob("*.sources"))
@@ -120,6 +123,8 @@ def plan(root, arch, gvisor_date):
     for path in files:
         raw = path.read_bytes()
         text = raw.decode("utf-8")
+        if gvisor_date is None and (path.name in {"gvisor.list", "gvisor.sources"} or "storage.googleapis.com/gvisor/releases" in text):
+            raise ValueError(f"Unexpected gVisor repository on control plane: {path}")
         # Recognize unexpected versions of our owned repositories as well as exact definitions.
         matches = [spec for spec in specs.values() if spec["uri"].split(":/stable:")[0] in text]
         named = [spec for spec in specs.values() if path.name in spec["paths"]]
@@ -145,7 +150,9 @@ def plan(root, arch, gvisor_date):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", choices=["arm64", "amd64"], required=True)
-    parser.add_argument("--gvisor-date", required=True)
+    gvisor = parser.add_mutually_exclusive_group(required=True)
+    gvisor.add_argument("--gvisor-date")
+    gvisor.add_argument("--no-gvisor", action="store_true")
     parser.add_argument("--root", type=Path, default=Path("/"))
     args = parser.parse_args()
     try:

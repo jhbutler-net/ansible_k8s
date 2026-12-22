@@ -1,0 +1,92 @@
+---
+- name: Read the current kubeadm configuration
+  become: true
+  ansible.builtin.command: kubectl --kubeconfig=/etc/kubernetes/admin.conf get configmap kubeadm-config -n kube-system -o json
+  changed_when: false
+  register: jb_control_plane_configmap
+
+- name: Read actual kube-apiserver arguments
+  become: true
+  ansible.builtin.command: >-
+    kubectl --kubeconfig=/etc/kubernetes/admin.conf get pod kube-apiserver-{{ inventory_hostname }} -n kube-system -o json
+  changed_when: false
+  register: jb_control_plane_apiserver
+
+- name: Record kubeadm configuration for validation
+  ansible.builtin.set_fact:
+    jb_control_plane_cluster_config: '{{ (jb_control_plane_configmap.stdout | from_json).data.ClusterConfiguration | from_yaml }}'
+
+- name: Require the existing single stacked etcd configuration, issuer and both audiences
+  ansible.builtin.assert:
+    that:
+      - jb_control_plane_cluster_config.apiVersion == 'kubeadm.k8s.io/v1beta4'
+      - jb_control_plane_cluster_config.proxy.disabled | bool
+      - jb_control_plane_cluster_config.etcd.local.dataDir == '/var/lib/etcd'
+      - jb_control_plane_cluster_config.controlPlaneEndpoint == (ansible_host ~ ':6443')
+      - ('--api-audiences=' ~ (jb_k8s_api_audiences | join(','))) in (jb_control_plane_apiserver.stdout | from_json).spec.containers[0].command
+      - >-
+        '--service-account-issuer=https://kubernetes.default.svc.cluster.local'
+        in (jb_control_plane_apiserver.stdout | from_json).spec.containers[0].command
+
+- name: Verify kube-proxy remains disabled in the live cluster
+  become: true
+  ansible.builtin.command: kubectl --kubeconfig=/etc/kubernetes/admin.conf get daemonset kube-proxy -n kube-system --ignore-not-found -o name
+  changed_when: false
+  register: jb_control_plane_proxy
+  failed_when: jb_control_plane_proxy.rc != 0 or jb_control_plane_proxy.stdout | length != 0
+
+- name: Verify the existing static control-plane pods are Ready
+  become: true
+  ansible.builtin.command: >-
+    kubectl --kubeconfig=/etc/kubernetes/admin.conf wait --for=condition=Ready
+    pod/{{ item }}-{{ inventory_hostname }} -n kube-system --timeout=5m
+  loop: [kube-apiserver, kube-controller-manager, kube-scheduler, etcd]
+  changed_when: false
+
+- name: Verify kubeadm certificate validity
+  become: true
+  ansible.builtin.command: kubeadm certs check-expiration -o json
+  changed_when: false
+  register: jb_control_plane_certs
+
+- name: Require valid certificates and certificate authorities
+  ansible.builtin.assert:
+    that:
+      - (jb_control_plane_certs.stdout | from_json).kind == 'CertificateExpirationInfo'
+      - (jb_control_plane_certs.stdout | from_json).certificates | length > 0
+      - (jb_control_plane_certs.stdout | from_json).certificateAuthorities | length > 0
+
+- name: Check remaining lifetime for each certificate
+  ansible.builtin.assert:
+    that:
+      - not item.missing | bool
+      - item.residualTime | int > 0
+  loop: >-
+    {{ (jb_control_plane_certs.stdout | from_json).certificates +
+       (jb_control_plane_certs.stdout | from_json).certificateAuthorities }}
+  loop_control:
+    label: '{{ item.name }}'
+  when: item.name != 'super-admin.conf'
+
+- name: Calculate static manifest checksums
+  become: true
+  ansible.builtin.stat:
+    path: '/etc/kubernetes/manifests/{{ item }}.yaml'
+    checksum_algorithm: sha256
+  loop: [kube-apiserver, kube-controller-manager, kube-scheduler, etcd]
+  register: jb_control_plane_manifest_stats
+  failed_when: not jb_control_plane_manifest_stats.stat.exists or not jb_control_plane_manifest_stats.stat.isreg
+
+- name: Record the current protected control-plane configuration fingerprints
+  ansible.builtin.set_fact:
+    jb_control_plane_current_config:
+      kubeadm_cluster_configuration: '{{ (jb_control_plane_configmap.stdout | from_json).data.ClusterConfiguration | hash("sha256") }}'
+      static_manifests: >-
+        {{ dict(jb_control_plane_manifest_stats.results | map(attribute='item')
+           | zip(jb_control_plane_manifest_stats.results | map(attribute='stat.checksum'))) }}
+
+- name: Require exact original control-plane configuration after maintenance
+  ansible.builtin.assert:
+    that: jb_control_plane_current_config == jb_control_plane_original_config
+    fail_msg: Static manifests or kubeadm configuration changed during OS maintenance. Review the original private backup before uncordoning.
+  when: jb_control_plane_original_config is defined

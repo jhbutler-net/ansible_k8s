@@ -25,7 +25,9 @@
   become: true
   delegate_to: '{{ jb_drain_host }}'
   ansible.builtin.script:
-    cmd: "{{ (playbook_dir ~ '/../scripts/kubernetes-patch-gate.py') | quote }} canary --node {{ inventory_hostname | quote }}"
+    cmd: >-
+      {{ (playbook_dir ~ '/../scripts/kubernetes-patch-gate.py') | quote }} canary
+      --node {{ jb_recovery_canary_node | default(inventory_hostname) | quote }}
     executable: /usr/bin/python3
   changed_when: true
   register: jb_cleanup_rbd_result

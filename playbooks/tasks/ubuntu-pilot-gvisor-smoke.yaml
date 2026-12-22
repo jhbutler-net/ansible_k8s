@@ -20,7 +20,7 @@
         runtimeClassName: gvisor
         restartPolicy: Never
         nodeSelector:
-          kubernetes.io/hostname: '{{ inventory_hostname }}'
+          kubernetes.io/hostname: '{{ jb_recovery_canary_node | default(inventory_hostname) }}'
           gvisor.dev/enabled: 'true'
         containers:
           - name: smoke
@@ -54,7 +54,7 @@
         -o jsonpath={.spec.nodeName}
       register: jb_pilot_gvisor_node
       changed_when: false
-      failed_when: jb_pilot_gvisor_node.stdout != inventory_hostname
+      failed_when: jb_pilot_gvisor_node.stdout != (jb_recovery_canary_node | default(inventory_hostname))
 
     - name: Read the gVisor smoke test output
       become: true

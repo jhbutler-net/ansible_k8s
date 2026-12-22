@@ -296,6 +296,8 @@ def check_eviction_policy(config, workers, pods, deployments, statefulsets, clus
     """Identify all affected owners, singleton outages, emptyDir and PDB blockers."""
     accepted = set(config["accepted_downtime"])
     emptydir_accepted = set(config["accepted_emptydir"])
+    emptydir_by_owner = config.get("accepted_emptydir_by_owner")
+    hostpath_by_owner = config.get("accepted_hostpath_by_owner")
     errors = set()
     for entry in eviction_inventory(workers, pods, deployments, statefulsets, clusters):
         key = entry["owner"]
@@ -307,6 +309,14 @@ def check_eviction_policy(config, workers, pods, deployments, statefulsets, clus
             errors.add(f"Accept downtime or provide distributed ready replicas: {key}")
         if entry["emptydir_volumes"] and key not in emptydir_accepted:
             errors.add(f"Review emptyDir discard and list owner: {key}")
+        if emptydir_by_owner is not None:
+            unreviewed = set(entry["emptydir_volumes"]) - set(emptydir_by_owner.get(key, []))
+            if unreviewed:
+                errors.add(f"Unreviewed emptyDir volumes for {key}: {sorted(unreviewed)}")
+        if hostpath_by_owner is not None:
+            unreviewed = set(entry["hostpath_volumes"]) - set(hostpath_by_owner.get(key, []))
+            if unreviewed:
+                errors.add(f"Unreviewed hostPath volumes for {key}: {sorted(unreviewed)}")
         for pdb in entry["pdb_blockers"]:
             errors.add(f"PDB blocks {key}: {pdb}")
     if errors:
@@ -446,20 +456,15 @@ def backup(directory, config=None):
         print("Snapshot status and offline etcd restore verified.")
     else:
         print("[SKIP] backup-validation: disabled by operator")
-    run(
-        [
-            "tar",
-            "-czf",
-            str(directory / "host-config.tar.gz"),
-            "-C",
-            "/",
-            "etc/kubernetes",
-            "var/lib/kubelet/config.yaml",
-            "var/lib/kubelet/kubeadm-flags.env",
-            "etc/containerd/config.toml",
-        ],
-        timeout=900,
-    )
+    recovery_paths = ["etc/kubernetes", "var/lib/kubelet/config.yaml",
+                      "var/lib/kubelet/kubeadm-flags.env", "etc/containerd/config.toml"]
+    if config.get("host_release_recovery"):
+        recovery_paths.extend(path for path in (
+            "etc/fstab", "etc/netplan", "etc/hostname", "etc/hosts", "etc/ssh", "etc/machine-id",
+            "etc/apt", "etc/default/grub", "boot/grub/grub.cfg", "boot/efi/EFI/ubuntu",
+            "etc/systemd/system/kubelet.service.d",
+        ) if Path("/").joinpath(path).exists())
+    run(["tar", "-czf", str(directory / "host-config.tar.gz"), "-C", "/", *recovery_paths], timeout=900)
     print(
         f"Saved etcd snapshot using {image}; protected the host configuration."
     )
