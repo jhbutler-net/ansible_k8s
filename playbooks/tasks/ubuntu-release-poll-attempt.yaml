@@ -1,0 +1,77 @@
+---
+- name: Observe the original job and recover a transient SSH or sudo interruption
+  when: jb_release_poll_active | bool
+  become: true
+  vars:
+    ansible_ssh_timeout: '{{ jb_release_poll_ssh_timeout | int }}'
+    ansible_ssh_args: '-C -o ControlMaster=no -o ControlPersist=no -o ControlPath=none'
+    ansible_python_interpreter: /usr/bin/python3
+  block:
+    - name: Poll the existing release job over fresh SSH connections and the current Ubuntu Python
+      ansible.builtin.async_status:
+        jid: '{{ jb_release_job_id }}'
+        mode: status
+      register: jb_release_poll_result
+      changed_when: false
+      failed_when: false
+      until: >-
+        jb_release_poll_result.finished | default(false) | bool or
+        now(utc=true).timestamp() | int >= jb_release_poll_deadline | int
+      retries: '{{ (jb_release_poll_total_timeout | int // jb_release_poll_interval | int) + 1 }}'
+      delay: '{{ jb_release_poll_interval | int }}'
+      ignore_errors: true
+      ignore_unreachable: true
+
+    - name: Preserve the result of the actual observation across skipped future attempts
+      ansible.builtin.set_fact:
+        jb_release_job_result: '{{ jb_release_poll_result }}'
+
+    - name: Record an interrupted SSH or privilege escalation observation
+      ansible.builtin.set_fact:
+        jb_release_poll_disconnects: '{{ jb_release_poll_disconnects | int + 1 }}'
+        jb_release_poll_last_error: '{{ jb_release_job_result.msg | default("Connection interrupted") }}'
+      when: jb_release_job_result.unreachable | default(false) | bool
+
+    - name: Report the connectivity interruption and the original job being retained
+      ansible.builtin.debug:
+        msg: >-
+          Lost contact with {{ inventory_hostname }} while observing {{ jb_release_job_id }}.
+          Reconnecting for up to {{ jb_release_poll_reconnect_timeout }} seconds within the observation deadline.
+          {{ jb_release_poll_last_error }}
+      when: jb_release_job_result.unreachable | default(false) | bool
+
+    - name: Save the running reconnect checkpoint for the owner before waiting
+      ansible.builtin.include_tasks: ubuntu-cleanup-report-write.yaml
+      vars:
+        jb_cleanup_report_phase: pilot-release-reconnecting
+        jb_cleanup_report_status: running
+      when:
+        - jb_release_job_result.unreachable | default(false) | bool
+        - jb_cleanup_report_file is defined
+
+    - name: Wait for SSH, sudo and Ubuntu Python to respond again without starting another release job
+      ansible.builtin.wait_for_connection:
+        connect_timeout: '{{ jb_release_poll_ssh_timeout | int }}'
+        delay: '{{ jb_release_poll_interval | int }}'
+        sleep: '{{ jb_release_poll_interval | int }}'
+        timeout: >-
+          {{ [jb_release_poll_reconnect_timeout | int,
+              [1, jb_release_poll_deadline | int - now(utc=true).timestamp() | int - jb_release_poll_interval | int] | max] | min }}
+      register: jb_release_poll_reconnection
+      ignore_errors: true
+      ignore_unreachable: true
+      when:
+        - jb_release_job_result.unreachable | default(false) | bool
+        - now(utc=true).timestamp() | int < jb_release_poll_deadline | int
+
+    - name: Decide whether another connection can safely observe the exact same job
+      ansible.builtin.set_fact:
+        jb_release_poll_active: >-
+          {{ jb_release_job_result.unreachable | default(false) | bool and
+             jb_release_poll_reconnection is succeeded and jb_release_poll_reconnection is not skipped and
+             not (jb_release_poll_reconnection.unreachable | default(false) | bool) and
+             now(utc=true).timestamp() | int < jb_release_poll_deadline | int }}
+        jb_release_poll_stop_reason: >-
+          {{ jb_release_poll_reconnection.msg | default('The SSH recovery window expired.')
+             if jb_release_poll_reconnection is failed or jb_release_poll_reconnection.unreachable | default(false) | bool
+             else '' }}

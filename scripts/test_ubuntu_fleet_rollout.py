@@ -68,7 +68,8 @@ class FleetTests(unittest.TestCase):
         if self.interrupt and node == "k8s-worker2" and mode == "apply":
             self.interrupt = False
             report.update({"status": "detached", "pilot_release_async_job_id": "j123.456", "pilot_release_async_rc": None,
-                           "original_baseline_path": "/var/tmp/original/baseline.json", "placement_and_recovery_completed": False})
+                           "original_baseline_path": "/var/tmp/original/baseline.json", "placement_and_recovery_completed": False,
+                           "pilot_release_poll": {"stop_reason": "simulated reconnect timeout"}})
             fleet.write_json(path / "latest-pilot-resume-vars.json", {"jb_pilot_async_job_id": "j123.456", "jb_cleanup_baseline_path": "/var/tmp/original/baseline.json"})
         elif mode != "inspect":
             self.nodes[node]["status"]["nodeInfo"].update({"osImage": "Ubuntu 26.04.1 LTS", "kernelVersion": "7.0.0-48-generic"})
@@ -84,7 +85,7 @@ class FleetTests(unittest.TestCase):
         self.assertEqual([node for node, mode in self.calls], ["k8s-worker1", "k8s-worker2", "k8s-worker3", "k8s-worker5", "k8s-worker6", "k8s-worker8", "k8s-master-amd"])
         self.calls.clear()
         self.interrupt = True
-        with self.assertRaisesRegex(fleet.FleetStop, "Incomplete or mismatched recovery evidence for k8s-worker2"):
+        with self.assertRaisesRegex(fleet.FleetStop, "k8s-worker2 release job j123.456 detached: simulated reconnect timeout"):
             self.run_mode("apply")
         self.assertEqual(self.calls, [("k8s-worker1", "apply"), ("k8s-worker2", "apply")])
         state = fleet.read_json(self.root / "state/latest-rollout.json")

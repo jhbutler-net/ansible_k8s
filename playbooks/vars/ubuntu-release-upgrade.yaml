@@ -12,3 +12,8 @@ jb_release_base_pins:
   containerd.io: "{{ jb_containerd_package | default(jb_release_versions.results[3].stdout) }}"
 jb_release_pin_versions: >-
   {{ jb_release_base_pins | combine({'runsc': jb_release_gvisor_package} if jb_release_gvisor_package | length > 0 else {}) }}
+# The remote upgrade has a four-hour async lifetime. Allow another hour to retrieve its result.
+jb_release_poll_ssh_timeout: 180
+jb_release_poll_interval: 60
+jb_release_poll_reconnect_timeout: 3600
+jb_release_poll_total_timeout: 18000
