@@ -1,0 +1,55 @@
+---
+- name: Check the dedicated temporary release pin is absent
+  become: true
+  ansible.builtin.stat:
+    path: '{{ jb_release_pin_file }}'
+    follow: false
+  register: jb_pilot_prelaunch_pin
+  failed_when: jb_pilot_prelaunch_pin.stat.exists
+
+- name: Check for a running release upgrader without exposing its arguments
+  become: true
+  ansible.builtin.command:
+    argv: [pgrep, -f, '[d]o-release-upgrade|[/]tmp/ubuntu-release-upgrader-']
+  changed_when: false
+  register: jb_pilot_prelaunch_upgrader
+  failed_when: jb_pilot_prelaunch_upgrader.rc != 1 or jb_pilot_prelaunch_upgrader.stdout | trim | length > 0
+
+- name: Require all package manager locks to be unused before resuming stable preparation
+  become: true
+  ansible.builtin.command: fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock
+  changed_when: false
+  register: jb_pilot_prelaunch_locks
+  failed_when: >-
+    jb_pilot_prelaunch_locks.rc != 1 or jb_pilot_prelaunch_locks.stdout | trim | length > 0 or
+    jb_pilot_prelaunch_locks.stderr | trim | length > 0
+
+- name: Require complete package configuration before continuing the same drained stage
+  ansible.builtin.command: dpkg --audit
+  changed_when: false
+  register: jb_pilot_prelaunch_audit
+  failed_when: jb_pilot_prelaunch_audit.rc != 0 or jb_pilot_prelaunch_audit.stdout | trim | length > 0
+
+- name: Read the current node inventory from the owner context
+  delegate_to: localhost
+  ansible.builtin.command:
+    argv: [kubectl, --context, '{{ jb_cleanup_controller_context }}', get, nodes, -o, json]
+  changed_when: false
+  register: jb_pilot_prelaunch_nodes
+
+- name: Require the original cluster inventory and only the target cordon
+  ansible.builtin.assert:
+    that:
+      - >-
+        ((jb_pilot_prelaunch_nodes.stdout | from_json)['items'] | map(attribute='metadata.name') | sort) ==
+        (jb_k8s_gate_config.nodes | sort)
+      - (item.spec.unschedulable | default(false) | bool) == (item.metadata.name == inventory_hostname)
+      - item.status.nodeInfo.kubeletVersion == jb_k8s_gate_config.target
+      - >-
+        item.status.conditions | selectattr('type', 'equalto', 'Ready') | selectattr('status', 'equalto', 'True') | list | length == 1
+      - >-
+        item.status.conditions | selectattr('type', 'in', ['MemoryPressure', 'DiskPressure', 'PIDPressure'])
+        | selectattr('status', 'equalto', 'False') | list | length == 3
+  loop: '{{ (jb_pilot_prelaunch_nodes.stdout | from_json)["items"] }}'
+  loop_control:
+    label: '{{ item.metadata.name }}'

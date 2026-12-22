@@ -1,0 +1,33 @@
+---
+- name: Require the selected worker's original saved pilot report
+  ansible.builtin.assert:
+    that:
+      - >-
+        jb_pilot_prelaunch_report_path | default('') in
+        [(jb_cleanup_report_root ~ '/' ~ inventory_hostname ~ '/latest-pilot-apply.json'),
+         (jb_cleanup_report_root ~ '/' ~ inventory_hostname ~ '/latest-pilot-resume.json')]
+      - jb_cleanup_baseline_path | default('') is match('^/var/tmp/ubuntu-pilot-baseline-[A-Za-z0-9_-]+/baseline[.]json$')
+
+- name: Read the exact prior report before updating the latest report
+  ansible.builtin.set_fact:
+    jb_pilot_prelaunch_evidence: '{{ lookup("ansible.builtin.file", jb_pilot_prelaunch_report_path) | from_json }}'
+
+- name: Verify that the same approved run stopped strictly before its release launch boundary
+  ansible.builtin.assert:
+    that:
+      - jb_pilot_prelaunch_evidence.worker == inventory_hostname
+      - jb_pilot_prelaunch_evidence.fleet_run_id == jb_fleet_run_id
+      - jb_pilot_prelaunch_evidence.approval == jb_maintenance_approval
+      - jb_pilot_prelaunch_evidence.ubuntu_release == 'noble'
+      - jb_pilot_prelaunch_evidence.original_baseline_path == jb_cleanup_baseline_path
+      - jb_pilot_prelaunch_evidence.original_baseline_host == jb_drain_host
+      - jb_pilot_prelaunch_evidence.pilot_release_async_job_id | default('') | length == 0
+      - >-
+        jb_pilot_prelaunch_evidence.pilot_prelaunch_recoverable | default(false) | bool or
+        (jb_pilot_prelaunch_evidence.pilot_prelaunch_recoverable is not defined and
+         jb_pilot_prelaunch_evidence.phase == 'pilot-drained' and jb_pilot_prelaunch_evidence.status == 'running')
+    fail_msg: The original drained and prelaunch checkpoint is required. Do not start another release transaction.
+
+- name: Preserve the verified prelaunch recovery eligibility until the release boundary is reached
+  ansible.builtin.set_fact:
+    jb_pilot_prelaunch_recoverable: true

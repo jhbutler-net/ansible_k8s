@@ -28,6 +28,7 @@
       pilot_efi_recovery_after: '{{ jb_efi_recovery_after | default({}) }}'
       pilot_efi_recovery_backup: '{{ jb_efi_recovery_backup.path | default("") }}'
       pilot_efi_recovery_completed: '{{ jb_efi_recovery_completed | default(false) }}'
+      pilot_prelaunch_recoverable: '{{ jb_pilot_prelaunch_recoverable | default(false) }}'
       pilot_release_async_job_id: '{{ jb_release_job_id | default(jb_pilot_async_job_id | default("")) }}'
       pilot_release_async_finished: '{{ jb_release_job_finished | default(false) }}'
       pilot_release_async_rc: '{{ jb_release_job_result.rc | default(none) if jb_release_job_finished | default(false) | bool else none }}'

@@ -3,10 +3,13 @@
 import argparse
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+
+import yaml
 from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location("fleet", Path(__file__).with_name("ubuntu-fleet-rollout.py"))
@@ -17,10 +20,12 @@ SPEC.loader.exec_module(fleet)
 class FleetTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.scope = Path(__file__).resolve().parent.parent / "playbooks/vars/ubuntu-fleet-rollout.yaml"
         self.calls = []
         self.interrupt = False
+        self.interrupt_prelaunch = False
+        self.prelaunch_resume_seen = False
         self.nodes = {}
         for node in [f"k8s-worker{i}" for i in range(1, 9)] + ["k8s-master-amd"]:
             self.nodes[node] = {"metadata": {"name": node}, "spec": {"unschedulable": False}, "status": {
@@ -65,6 +70,22 @@ class FleetTests(unittest.TestCase):
             report["pilot_package_versions"].append(policy["jb_worker_gvisor_package"])
             report["pilot_package_holds"].append("runsc")
         path = self.root / "reports" / node
+        if self.interrupt_prelaunch and node == "k8s-worker2" and mode == "apply":
+            self.interrupt_prelaunch = False
+            self.nodes[node]["spec"]["unschedulable"] = True
+            report.update({"status": "running", "phase": "pilot-drained", "ubuntu_release": "noble",
+                           "original_baseline_path": "/var/tmp/ubuntu-pilot-baseline-original/baseline.json",
+                           "pilot_release_async_job_id": "", "placement_and_recovery_completed": False})
+            fleet.write_json(path / "latest-pilot-resume-vars.json", {"jb_cleanup_baseline_path": report["original_baseline_path"]})
+            fleet.write_json(path / "latest-pilot-apply.json", report)
+            return subprocess.CompletedProcess(argv, 4)
+        if mode == "resume" and policy.get("jb_pilot_resume_prelaunch"):
+            self.prelaunch_resume_seen = True
+            self.assertEqual(node, "k8s-worker2")
+            self.assertEqual(policy["jb_pilot_prelaunch_report_path"], str(path / "latest-pilot-apply.json"))
+            self.assertIn(f"@{path / 'latest-pilot-resume-vars.json'}", argv)
+            self.assertTrue(self.nodes[node]["spec"]["unschedulable"])
+            self.nodes[node]["spec"]["unschedulable"] = False
         if self.interrupt and node == "k8s-worker2" and mode == "apply":
             self.interrupt = False
             report.update({"status": "detached", "pilot_release_async_job_id": "j123.456", "pilot_release_async_rc": None,
@@ -98,6 +119,58 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(self.calls[-1], ("k8s-master-amd", "apply"))
         self.assertNotIn(("k8s-worker1", "apply"), self.calls)
         self.assertEqual(fleet.read_json(self.root / "state/latest-rollout.json")["status"], "success")
+
+    def test_resume_an_interrupted_drained_noble_stage_without_starting_again(self):
+        self.run_mode("inspect")
+        self.calls.clear()
+        self.interrupt_prelaunch = True
+        with self.assertRaisesRegex(fleet.FleetStop, "k8s-worker2 stage failed"):
+            self.run_mode("apply")
+        report = self.root / "reports/k8s-worker2/latest-pilot-apply.json"
+        prior = fleet.read_json(report)
+        # A prepared checkpoint could have lost the job-launch receipt. Refuse it.
+        fleet.write_json(report, {**prior, "phase": "pilot-noble-prepared"})
+        with self.assertRaisesRegex(fleet.FleetStop, "before a recoverable release job was recorded"):
+            self.run_mode("resume")
+        # Restore the exact older drained checkpoint, but reject mismatched inputs.
+        fleet.write_json(report, prior)
+        inputs = report.parent / "latest-pilot-resume-vars.json"
+        fleet.write_json(inputs, {"jb_cleanup_baseline_path": "/var/tmp/other/baseline.json"})
+        with self.assertRaisesRegex(fleet.FleetStop, "Prelaunch recovery inputs differ"):
+            self.run_mode("resume")
+        fleet.write_json(inputs, {"jb_cleanup_baseline_path": prior["original_baseline_path"]})
+        self.calls.clear()
+        self.run_mode("resume")
+        self.assertTrue(self.prelaunch_resume_seen)
+        self.assertEqual(self.calls[0], ("k8s-worker2", "resume"))
+        self.assertNotIn(("k8s-worker1", "apply"), self.calls)
+
+    def test_ansible_prelaunch_checkpoint_validation(self):
+        report = self.root / "reports/localhost/latest-pilot-apply.json"
+        baseline = "/var/tmp/ubuntu-pilot-baseline-original/baseline.json"
+        evidence = {"worker": "localhost", "fleet_run_id": "original-run", "approval": "issue-389",
+                    "ubuntu_release": "noble", "original_baseline_path": baseline, "original_baseline_host": "master",
+                    "pilot_release_async_job_id": "", "phase": "pilot-drained", "status": "running"}
+        fleet.write_json(report, evidence)
+        tasks = Path(__file__).resolve().parents[1] / "playbooks/tasks"
+        play = [{"name": "Verify saved prelaunch evidence", "hosts": "localhost", "connection": "local",
+                 "gather_facts": False, "vars": {"jb_pilot_prelaunch_report_path": str(report),
+                     "jb_cleanup_report_root": str(self.root / "reports"), "jb_cleanup_baseline_path": baseline,
+                     "jb_fleet_run_id": "original-run", "jb_maintenance_approval": "issue-389", "jb_drain_host": "master"},
+                 "tasks": [{"name": "Run production checkpoint validation",
+                            "ansible.builtin.include_tasks": str(tasks / "ubuntu-pilot-prelaunch-evidence.yaml")},
+                           {"name": "Require prelaunch eligibility", "ansible.builtin.assert":
+                            {"that": "jb_pilot_prelaunch_recoverable | bool"}}]}]
+        file = self.root / "verify-checkpoint.yaml"
+        file.write_text(yaml.safe_dump(play))
+        argv = ["uv", "run", "ansible-playbook", "-i", "localhost,", str(file)]
+        env = {**os.environ, "ANSIBLE_LOCAL_TEMP": str(self.root / "local-tmp")}
+        result = subprocess.run(argv, cwd=tasks.parent.parent, env=env, text=True, capture_output=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        fleet.write_json(report, {**evidence, "phase": "pilot-noble-prepared"})
+        result = subprocess.run(argv, cwd=tasks.parent.parent, env=env, text=True, capture_output=True, check=False)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("original drained and prelaunch checkpoint is required", result.stdout)
 
     def test_apply_requires_matching_successful_inspection(self):
         with self.assertRaisesRegex(fleet.FleetStop, "Run the full fleet inspect"):

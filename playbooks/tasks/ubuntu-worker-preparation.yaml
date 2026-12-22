@@ -51,7 +51,8 @@
   register: jb_worker_holds
   failed_when: >-
     jb_worker_kubernetes_packages | difference(jb_worker_holds.stdout_lines) | length != 0 or
-    (('runsc' in jb_worker_holds.stdout_lines) != (jb_worker_gvisor_was_held | bool))
+    ((('runsc' in jb_worker_holds.stdout_lines) != (jb_worker_gvisor_was_held | bool)) and
+    not (jb_pilot_resume_prelaunch | default(false) | bool and 'runsc' in jb_worker_holds.stdout_lines))
 
 - name: Read reviewed containerd config checksum
   become: true
@@ -123,7 +124,9 @@
       become: true
       ansible.builtin.reboot:
         reboot_timeout: 1800
-      when: jb_worker_stable_updates is changed or jb_worker_reboot_required.stat.exists
+      when: >-
+        jb_worker_stable_updates is changed or jb_worker_reboot_required.stat.exists or
+        jb_pilot_resume_prelaunch | default(false) | bool
 
     - name: Require no pending stable package transaction before LTS upgrade  # noqa command-instead-of-module
       ansible.builtin.command: apt-get -s dist-upgrade

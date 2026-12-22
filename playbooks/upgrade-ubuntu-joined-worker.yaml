@@ -17,6 +17,7 @@
     ansible_ssh_args: '-C -o ControlMaster=auto -o ControlPersist=600s -o ServerAliveInterval=30 -o ServerAliveCountMax=3'
     jb_pilot_mode: inspect
     jb_pilot_detach_after_launch: false
+    jb_pilot_resume_prelaunch: false
     jb_cleanup_report_mode: 'pilot-{{ jb_pilot_mode }}'
     jb_cleanup_min_free_bytes: 16106127360
     jb_cleanup_report_outcome: incomplete
@@ -42,6 +43,10 @@
           - ansible_facts.architecture == jb_pilot_architecture | default('')
           - jb_pilot_mode in ['inspect', 'apply', 'resume']
           - >-
+            not jb_pilot_resume_prelaunch | bool or
+            (jb_pilot_mode == 'resume' and ansible_facts.distribution_release == 'noble' and
+             jb_pilot_async_job_id | default('') | length == 0 and jb_fleet_run_id | default('') | length > 0)
+          - >-
             not jb_pilot_efi_recovery | default(false) | bool or
             (jb_pilot_mode == 'resume' and ansible_facts.architecture == 'x86_64' and
              ansible_facts.distribution_release == 'resolute' and jb_pilot_efi_recovery_approval | default('') | length > 0 and
@@ -64,6 +69,10 @@
       ansible.builtin.set_fact:
         jb_control_plane_orchestration: '{{ jb_maintenance_control_plane | bool }}'
 
+    - name: Validate the saved prelaunch recovery evidence before initializing another report
+      ansible.builtin.include_tasks: tasks/ubuntu-pilot-prelaunch-evidence.yaml
+      when: jb_pilot_resume_prelaunch | bool
+
     - name: Initialize the private pilot report
       ansible.builtin.import_tasks: tasks/ubuntu-cleanup-report-init.yaml
 
@@ -81,70 +90,8 @@
             jb_k8s_service_probes: '{{ jb_cleanup_service_probes | default([]) }}'
 
         - name: Inspect the initial Noble host and cluster before any disruption
+          ansible.builtin.include_tasks: tasks/ubuntu-pilot-noble-preflight.yaml
           when: jb_pilot_mode != 'resume'
-          block:
-            - name: Inspect the protected control-plane configuration and certificate health
-              ansible.builtin.include_tasks: tasks/ubuntu-control-plane-config.yaml
-              when: jb_maintenance_control_plane | bool
-
-            - name: Inspect the reviewed worker preparation and existing stable package policy
-              ansible.builtin.include_tasks: tasks/ubuntu-worker-preparation.yaml
-              vars:
-                jb_maintenance_mode: inspect
-
-            - name: Inspect the normal LTS offer and exact candidate pins including gVisor
-              ansible.builtin.include_tasks: tasks/ubuntu-release-upgrade.yaml
-              vars:
-                jb_maintenance_mode: inspect
-                jb_containerd_package: '{{ jb_worker_noble_containerd }}'
-                jb_release_gvisor_package: '{{ jb_worker_gvisor_package }}'
-
-            - name: Verify the exact current source definitions and reviewed keyrings before the drain
-              become: true
-              ansible.builtin.script:
-                cmd: >-
-                  {{ (playbook_dir ~ '/../scripts/ubuntu-joined-source-plan.py') | quote }}
-                  --arch {{ jb_dpkg_arch }}
-                  {{ "--no-gvisor" if jb_maintenance_control_plane | bool else ("--gvisor-date " ~ jb_worker_gvisor_package.split(".")[0]) }}
-              changed_when: false
-              register: jb_pilot_source_plan
-
-            - name: Verify keyring identity against pre-pilot readback
-              become: true
-              ansible.builtin.stat:
-                path: '{{ item.key }}'
-                checksum_algorithm: sha256
-              loop: '{{ jb_joined_keyring_sha256 | dict2items }}'
-              register: jb_pilot_keyrings
-              failed_when: not jb_pilot_keyrings.stat.exists or jb_pilot_keyrings.stat.checksum != item.value
-
-            - name: Require stable origins, supported firmware and valid root headroom for the start of the pilot
-              ansible.builtin.assert:
-                that:
-                  - jb_release_offer.stdout is search('26\\.04\\.1 LTS')
-                  - jb_stable_origins_before.stdout is not search('noble-proposed|resolute-proposed')
-                  - jb_release_space.stdout_lines[1].split()[3] | int >= jb_cleanup_min_free_bytes | int
-                  - not (inventory_hostname in groups.get('pi-workers', [])) or jb_eeprom_current | int >= jb_eeprom_minimum | int
-                fail_msg: Reconcile stable sources, firmware and root capacity before selecting the joined pilot.
-
-            - name: Record inspected root free capacity for the pilot report
-              ansible.builtin.set_fact:
-                jb_cleanup_free_bytes: '{{ jb_release_space.stdout_lines[1].split()[3] | int }}'
-
-            - name: Verify Kubernetes, API, etcd, capacity, workloads, storage, network and existing backup/restore before disruption
-              ansible.builtin.include_tasks: tasks/k8s-patch-gate.yaml
-              loop: '{{ jb_k8s_cluster_categories | reject("equalto", "baseline") | list }}'
-              loop_control:
-                loop_var: jb_k8s_gate_category
-              vars:
-                jb_k8s_gate_phase: before
-                jb_k8s_gate_node: '{{ inventory_hostname }}'
-
-            - name: Save the completed host and cluster preflight evidence
-              ansible.builtin.include_tasks: tasks/ubuntu-cleanup-report-write.yaml
-              vars:
-                jb_cleanup_report_phase: pilot-preflight
-                jb_cleanup_report_status: running
 
         - name: Execute the one explicitly approved joined release transition
           when: jb_pilot_mode == 'apply'
@@ -207,41 +154,15 @@
             - name: Perform the reviewed normal eviction drain
               ansible.builtin.include_tasks: tasks/ubuntu-worker-normal-drain.yaml
 
+            - name: Mark the drained stage as recoverable before any release launch
+              ansible.builtin.set_fact:
+                jb_pilot_prelaunch_recoverable: true
+
             - name: Save the evidence at the drain boundary
               ansible.builtin.include_tasks: tasks/ubuntu-cleanup-report-write.yaml
               vars:
                 jb_cleanup_report_phase: pilot-drained
                 jb_cleanup_report_status: running
-
-            - name: Run default cleanup and the held stable Noble package preparation
-              ansible.builtin.include_tasks: tasks/ubuntu-worker-preparation.yaml
-              vars:
-                jb_maintenance_mode: apply
-
-            - name: Wait for the API after stable control-plane package preparation
-              ansible.builtin.include_tasks: tasks/ubuntu-control-plane-api-wait.yaml
-              when: jb_maintenance_control_plane | bool
-
-            - name: Record the prepared held package checkpoint before the release upgrade
-              ansible.builtin.include_tasks: tasks/ubuntu-cleanup-report-write.yaml
-              vars:
-                jb_cleanup_report_phase: pilot-noble-prepared
-                jb_cleanup_report_status: running
-
-            - name: Launch or complete the drained worker's Ubuntu 26.04.1 upgrade
-              ansible.builtin.include_tasks: tasks/ubuntu-release-upgrade.yaml
-              vars:
-                jb_maintenance_mode: apply
-                jb_containerd_package: '{{ jb_worker_noble_containerd }}'
-                jb_release_gvisor_package: '{{ jb_worker_gvisor_package }}'
-                jb_release_detach_after_launch: '{{ jb_pilot_detach_after_launch | bool }}'
-
-            - name: Save release and boot evidence before runtime reconciliation
-              ansible.builtin.include_tasks: tasks/ubuntu-cleanup-report-write.yaml
-              vars:
-                jb_cleanup_report_phase: pilot-resolute-booted
-                jb_cleanup_report_status: running
-              when: not jb_release_detached | default(false) | bool
 
         - name: Validate the owner-approved resume of an already-upgraded worker
           when: jb_pilot_mode == 'resume'
@@ -305,16 +226,63 @@
               ansible.builtin.set_fact:
                 jb_pilot_cordoned: true
 
-            - name: Record the recovered Resolute starting checkpoint
+            - name: Record the recovered starting checkpoint
               ansible.builtin.include_tasks: tasks/ubuntu-cleanup-report-write.yaml
               vars:
-                jb_cleanup_report_phase: pilot-resume
+                jb_cleanup_report_phase: '{{ "pilot-resume-prelaunch" if jb_pilot_resume_prelaunch | bool else "pilot-resume" }}'
                 jb_cleanup_report_status: running
+
+        - name: Revalidate the interrupted, still-drained Noble host before a first release launch
+          when: jb_pilot_resume_prelaunch | bool
+          block:
+            - name: Confirm no package or release transaction could already be in progress
+              ansible.builtin.include_tasks: tasks/ubuntu-pilot-prelaunch-host-checks.yaml
+
+            - name: Refresh the original host and cluster preflight against the preserved baseline
+              ansible.builtin.include_tasks: tasks/ubuntu-pilot-noble-preflight.yaml
+
+        - name: Prepare Noble and launch the approved release job once
+          when: jb_pilot_mode == 'apply' or jb_pilot_resume_prelaunch | bool
+          block:
+            - name: Run default cleanup and the held stable Noble package preparation
+              ansible.builtin.include_tasks: tasks/ubuntu-worker-preparation.yaml
+              vars:
+                jb_maintenance_mode: apply
+
+            - name: Wait for the API after stable control-plane package preparation
+              ansible.builtin.include_tasks: tasks/ubuntu-control-plane-api-wait.yaml
+              when: jb_maintenance_control_plane | bool
+
+            - name: End prelaunch recovery eligibility before entering the release launch boundary
+              ansible.builtin.set_fact:
+                jb_pilot_prelaunch_recoverable: false
+
+            - name: Record the prepared held package checkpoint before the release upgrade
+              ansible.builtin.include_tasks: tasks/ubuntu-cleanup-report-write.yaml
+              vars:
+                jb_cleanup_report_phase: pilot-noble-prepared
+                jb_cleanup_report_status: running
+
+            - name: Launch or complete the drained worker's Ubuntu 26.04.1 upgrade
+              ansible.builtin.include_tasks: tasks/ubuntu-release-upgrade.yaml
+              vars:
+                jb_maintenance_mode: apply
+                jb_containerd_package: '{{ jb_worker_noble_containerd }}'
+                jb_release_gvisor_package: '{{ jb_worker_gvisor_package }}'
+                jb_release_detach_after_launch: '{{ jb_pilot_detach_after_launch | bool }}'
+
+            - name: Save release and boot evidence before runtime reconciliation
+              ansible.builtin.include_tasks: tasks/ubuntu-cleanup-report-write.yaml
+              vars:
+                jb_cleanup_report_phase: pilot-resolute-booted
+                jb_cleanup_report_status: running
+              when: not jb_release_detached | default(false) | bool
 
         - name: Complete pending kernel activation for an interrupted but successful release job
           ansible.builtin.include_tasks: tasks/ubuntu-pilot-resume-pending-kernel.yaml
           when:
             - jb_pilot_mode == 'resume'
+            - not jb_pilot_resume_prelaunch | bool
             - ansible_facts.distribution_release == 'noble' or ansible_facts.kernel is version('7.0', '<')
 
         - name: Reconcile and verify the upgraded worker, then restore its placement
