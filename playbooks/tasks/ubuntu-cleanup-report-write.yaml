@@ -30,7 +30,11 @@
       pilot_efi_recovery_completed: '{{ jb_efi_recovery_completed | default(false) }}'
       pilot_release_async_job_id: '{{ jb_release_job_id | default(jb_pilot_async_job_id | default("")) }}'
       pilot_release_async_finished: '{{ jb_release_job_finished | default(false) }}'
-      pilot_release_async_rc: '{{ jb_release_job_result.rc | default(none) }}'
+      pilot_release_async_rc: '{{ jb_release_job_result.rc | default(none) if jb_release_job_finished | default(false) | bool else none }}'
+      pilot_release_poll:
+        ssh_interruptions: '{{ jb_release_poll_disconnects | default(0) }}'
+        last_connection_error: '{{ jb_release_poll_last_error | default("") }}'
+        stop_reason: '{{ jb_release_poll_stop_reason | default("") }}'
       pilot_reconciled_sources: '{{ jb_reconcile_sources | default([]) | map(attribute="path") | list }}'
       pilot_previous_sources: '{{ jb_reconcile_joined_previous_sources | default([]) }}'
       original_baseline_host: '{{ jb_drain_host | default("") }}'

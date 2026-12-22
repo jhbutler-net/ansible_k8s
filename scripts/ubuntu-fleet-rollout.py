@@ -248,6 +248,10 @@ class Rollout:
         self.save()
         if result.returncode != 0 or not report:
             raise FleetStop(f"{node} stage failed; see {log} and {path}")
+        if report.get("status") == "detached":
+            reason = report.get("pilot_release_poll", {}).get("stop_reason") or "No terminal release result was observed"
+            job = report.get("pilot_release_async_job_id", "unknown")
+            raise FleetStop(f"{node} release job {job} detached: {reason}. Resume using the saved job; see {path}")
         self.finish_stage(node, report, path, policy)
 
     def verify_entire_fleet(self):

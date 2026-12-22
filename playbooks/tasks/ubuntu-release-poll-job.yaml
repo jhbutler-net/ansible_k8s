@@ -3,22 +3,36 @@
   ansible.builtin.assert:
     that: jb_release_job_id | default('') is match('^j[0-9]+[.][0-9]+$')
 
-- name: Poll the existing release job over fresh SSH connections and the current Ubuntu Python
-  become: true
-  vars:
-    ansible_ssh_args: '-C -o ControlMaster=no -o ControlPersist=no -o ControlPath=none'
-    ansible_python_interpreter: /usr/bin/python3
-  ansible.builtin.async_status:
-    jid: '{{ jb_release_job_id }}'
-    mode: status
-  register: jb_release_job_result
-  changed_when: false
-  failed_when: false
-  until: jb_release_job_result.finished | default(false) | bool
-  retries: 240
-  delay: 60
-  ignore_errors: true
-  ignore_unreachable: true
+- name: Validate the release observation and reconnect budgets
+  ansible.builtin.assert:
+    that:
+      - jb_release_poll_ssh_timeout | int > 0
+      - jb_release_poll_interval | int > 0
+      - jb_release_poll_reconnect_timeout | int >= jb_release_poll_interval | int
+      - jb_release_poll_total_timeout | int >= jb_release_poll_reconnect_timeout | int
+
+- name: Initialize the controller-side release observation deadline and evidence
+  ansible.builtin.set_fact:
+    jb_release_poll_deadline: '{{ now(utc=true).timestamp() | int + jb_release_poll_total_timeout | int }}'
+    jb_release_poll_active: true
+    jb_release_poll_disconnects: 0
+    jb_release_poll_last_error: ''
+    jb_release_poll_stop_reason: ''
+    jb_release_job_result: {}
+
+- name: Observe the saved release job and recover interrupted connections within the bounded window
+  ansible.builtin.include_tasks: ubuntu-release-poll-attempt.yaml
+  loop: '{{ range(0, (jb_release_poll_reconnect_timeout | int // jb_release_poll_interval | int) + 2) | list }}'
+  loop_control:
+    loop_var: jb_release_poll_attempt
+    label: 'Connection attempt {{ jb_release_poll_attempt + 1 }}'
+  when: jb_release_poll_active | bool
+
+- name: Record a bounded detach reason if no terminal result was observed
+  ansible.builtin.set_fact:
+    jb_release_poll_stop_reason: >-
+      {{ jb_release_poll_stop_reason or 'The release observation deadline or reconnect attempt budget was exhausted.' }}
+  when: not jb_release_job_result.finished | default(false) | bool
 
 - name: Record whether the existing job returned a definitive result
   ansible.builtin.set_fact:
@@ -52,8 +66,9 @@
 - name: Report that the remote job remains detached when SSH or polling is interrupted
   ansible.builtin.debug:
     msg: >-
-      The release job {{ jb_release_job_id }} has no terminal result yet. Its held package pin remains installed.
-      Resume with the saved pilot inputs rather than starting another upgrade.
+      The release job {{ jb_release_job_id }} has no terminal result yet. {{ jb_release_poll_stop_reason }}
+      SSH interruptions: {{ jb_release_poll_disconnects }}. Last connection error: {{ jb_release_poll_last_error or "none recorded" }}.
+      Its held package pin remains installed. Resume with the saved pilot inputs rather than starting another upgrade.
   when: jb_release_detached | bool
 
 - name: Reset the controller connection after observing the job so later tasks cannot reuse a stale SSH session
