@@ -199,6 +199,63 @@ class PatchGateTests(unittest.TestCase):
                     [cluster()],
                 )
 
+    def test_eviction_inventory_requires_ready_replicas_on_separate_nodes(self):
+        db = cluster()
+        db["spec"]["instances"] = 2
+        first = pod()
+        first["status"]["conditions"] = [{"type": "Ready", "status": "True"}]
+        second = pod()
+        second["metadata"]["name"] = "db-2"
+        second["spec"]["nodeName"] = "worker2"
+        second["status"]["conditions"] = [{"type": "Ready", "status": "False"}]
+        config = {"accepted_downtime": [], "accepted_emptydir": ["postgres/Cluster/db"]}
+        with patch.object(gate, "items", return_value=[]):
+            inventory = gate.eviction_inventory({"worker1"}, [first, second], [], [], [db])
+            self.assertEqual(inventory[0]["ready_nodes"], ["worker1"])
+            self.assertTrue(inventory[0]["requires_downtime"])
+            self.assertEqual(inventory[0]["emptydir_volumes"], ["scratch"])
+            with self.assertRaisesRegex(gate.GateError, "Accept downtime"):
+                gate.check_eviction_policy(config, {"worker1"}, [first, second], [], [], [db])
+            second["status"]["conditions"][0]["status"] = "True"
+            gate.check_eviction_policy(config, {"worker1"}, [first, second], [], [], [db])
+            second["spec"].pop("nodeName")
+            with self.assertRaisesRegex(gate.GateError, "Accept downtime"):
+                gate.check_eviction_policy(config, {"worker1"}, [first, second], [], [], [db])
+
+    def test_fleet_placement_records_blockers_without_accepting_them(self):
+        selected = pod()
+        selected["status"]["conditions"] = [{"type": "Ready", "status": "True"}]
+        master = {
+            "metadata": {"name": "master", "labels": {"node-role.kubernetes.io/control-plane": ""}},
+            "spec": {}, "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+        }
+        worker = {
+            "metadata": {"name": "worker1"}, "spec": {},
+            "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+        }
+        mirror = pod()
+        mirror["metadata"]["name"] = "api"
+        mirror["metadata"]["annotations"] = {"kubernetes.io/config.mirror": "mirror"}
+        mirror["spec"]["nodeName"] = "master"
+        resources = {"nodes": [master, worker], "pods": [selected, mirror], "deployments": [],
+                     "statefulsets": [], "clusters.postgresql.cnpg.io": [cluster()],
+                     "replicasets": [], "poddisruptionbudgets": [pdb()]}
+        output = io.StringIO()
+        with patch.object(gate, "items", side_effect=lambda name: resources[name]), \
+             patch.object(gate, "storage"), patch.object(gate, "check_request_headroom"), \
+             patch.object(gate, "safe_to_stop", side_effect=gate.GateError("Ceph stop denied")), \
+             redirect_stdout(output):
+            gate.fleet_placement({"nodes": ["master", "worker1"], "workers": ["worker1"]})
+        result = json.loads(output.getvalue())
+        plan = result["nodes"]["worker1"]
+        self.assertEqual(plan["downtime_owners"], ["postgres/Cluster/db"])
+        self.assertEqual(plan["emptydir_volumes"], ["scratch"])
+        self.assertEqual(plan["ordinary_pods"][0]["pdb_blockers"], ["postgres/db-primary"])
+        self.assertFalse(plan["ceph_safe_to_stop"]["passed"])
+        self.assertEqual(plan["ceph_safe_to_stop"]["blocker"], "Ceph stop denied")
+        self.assertEqual(result["nodes"]["master"]["static_pods"], ["postgres/api"])
+        self.assertIsNone(result["nodes"]["master"]["ceph_safe_to_stop"])
+
     def test_pdb_match_expressions(self):
         labels = {"role": "primary"}
         self.assertTrue(

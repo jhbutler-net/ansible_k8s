@@ -1,0 +1,10 @@
+---
+# Read-only reports for the full joined inventory. Keep live apply gates separate.
+- name: Inspect joined package, release, firmware and filesystem state
+  ansible.builtin.import_playbook: inspect-ubuntu-rollout.yaml
+
+- name: Inspect AMD64 EFI mount and GRUB installation devices
+  ansible.builtin.import_playbook: inspect-ubuntu-efi.yaml
+
+- name: Inspect current per-node eviction, capacity and storage placement
+  ansible.builtin.import_playbook: inspect-ubuntu-fleet-placement.yaml

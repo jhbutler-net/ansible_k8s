@@ -1,0 +1,60 @@
+---
+- name: Inspect fleet drain placement and Ceph safety without changing workloads
+  hosts: masters
+  gather_facts: false
+  vars_files:
+    - vars/k8s.yaml
+    - vars/k8s-patch.yaml
+  vars:
+    jb_ubuntu_report_root: '{{ lookup("ansible.builtin.env", "HOME") }}/.local/state/ansible-k8s/ubuntu-fleet'
+    jb_k8s_accepted_ceph_warnings:
+      - AUTH_INSECURE_CLIENT_KEY_TYPE
+      - AUTH_INSECURE_KEYS_ALLOWED
+      - AUTH_INSECURE_KEYS_CREATABLE
+  tasks:
+    - name: Require the inventory management host for the read-only placement scan
+      ansible.builtin.assert:
+        that: inventory_hostname == jb_drain_host and ansible_play_hosts_all | length == 1
+
+    - name: Inspect ordinary workloads, readiness distribution, volumes, capacity and Ceph safe-to-stop
+      become: true
+      ansible.builtin.script:
+        cmd: >-
+          {{ (playbook_dir ~ '/../scripts/kubernetes-patch-gate.py') | quote }} placement
+          --config {{ jb_k8s_gate_config | to_json | quote }}
+        executable: /usr/bin/python3
+      register: jb_ubuntu_placement_result
+      changed_when: false
+      failed_when: false
+      ignore_unreachable: true
+
+    - name: Create the private local fleet report directory
+      delegate_to: localhost
+      become: false
+      ansible.builtin.file:
+        path: '{{ jb_ubuntu_report_root }}'
+        state: directory
+        mode: '0700'
+      changed_when: false
+
+    - name: Persist the placement report or the diagnostic error
+      delegate_to: localhost
+      become: false
+      ansible.builtin.copy:
+        dest: '{{ jb_ubuntu_report_root }}/latest-placement.json'
+        content: >-
+          {{ ((jb_ubuntu_placement_result.stdout | from_json) if jb_ubuntu_placement_result.rc | default(-1) == 0 else
+              {"failure": {"rc": jb_ubuntu_placement_result.rc | default(-1),
+                           "message": jb_ubuntu_placement_result.msg | default(jb_ubuntu_placement_result.stderr | default(""))}})
+             | combine({"inspected_utc": now(utc=true, fmt="%Y-%m-%dT%H:%M:%SZ")}) | to_nice_json }}
+        mode: '0600'
+      changed_when: false
+
+    - name: Require the read-only placement scan returned a report
+      ansible.builtin.assert:
+        that: jb_ubuntu_placement_result.rc | default(-1) == 0
+        fail_msg: 'Placement inspection failed. See {{ jb_ubuntu_report_root }}/latest-placement.json.'
+
+    - name: Report the saved placement and per-node safety evidence location
+      ansible.builtin.debug:
+        msg: 'Review {{ jb_ubuntu_report_root }}/latest-placement.json before approving a worker scope.'

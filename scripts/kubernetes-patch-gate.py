@@ -2,6 +2,8 @@
 """Owner-side validation for the serial TinyDev Kubernetes patch rollout."""
 
 import argparse
+from contextlib import redirect_stdout
+import io
 import datetime as dt
 import json
 import os
@@ -221,8 +223,8 @@ def check_request_headroom(nodes, pods, workers):
             print(f"{target}: {resource} requested={used + movable}, allocatable={capacity}")
 
 
-def check_eviction_policy(config, workers, pods, deployments, statefulsets, clusters):
-    """Identify all affected owners, singleton outages, emptyDir and PDB blockers."""
+def eviction_inventory(workers, pods, deployments, statefulsets, clusters):
+    """Describe every active ordinary pod affected by a worker drain."""
     replicasets = {identity(rs): rs for rs in items("replicasets")}
     controllers = {
         (kind, identity(obj)): obj
@@ -233,11 +235,8 @@ def check_eviction_policy(config, workers, pods, deployments, statefulsets, clus
         )
         for obj in group
     }
-    accepted = set(config["accepted_downtime"])
-    emptydir_accepted = set(config["accepted_emptydir"])
     pdbs = items("poddisruptionbudgets")
-    errors = set()
-    owner_nodes = {}
+    ready_owner_nodes = {}
     owner_by_pod = {}
     for pod in pods:
         if not evictable_pod(pod):
@@ -253,41 +252,63 @@ def check_eviction_policy(config, workers, pods, deployments, statefulsets, clus
             else f"{ns}/Pod/{pod['metadata']['name']}"
         )
         owner_by_pod[identity(pod)] = (key, owner)
-        owner_nodes.setdefault(key, set()).add(pod["spec"].get("nodeName"))
+        node = pod["spec"].get("nodeName")
+        ready_owner_nodes.setdefault(key, set())
+        if node and ready(pod):
+            ready_owner_nodes[key].add(node)
+    inventory = []
     for pod in pods:
-        if (
-            identity(pod) not in owner_by_pod
-            or pod["spec"].get("nodeName") not in workers
-        ):
+        node = pod["spec"].get("nodeName")
+        if identity(pod) not in owner_by_pod or node not in workers:
             continue
         key, owner = owner_by_pod[identity(pod)]
         ns = pod["metadata"]["namespace"]
-        if not owner or owner["kind"] not in {"Deployment", "StatefulSet", "Cluster"}:
-            errors.add(
-                f"Unmanaged or job workload must finish/be resolved before drain: {key}"
-            )
-            continue
-        obj = controllers.get((owner["kind"], f"{ns}/{owner['name']}"))
-        require(obj is not None, f"Cannot establish controller for {key}")
-        replicas = obj["spec"].get(
-            "instances" if owner["kind"] == "Cluster" else "replicas", 1
-        )
-        if (replicas < 2 or len(owner_nodes[key]) < 2) and key not in accepted:
-            errors.add(f"Accept downtime or provide distributed replicas: {key}")
-        if (
-            any("emptyDir" in volume for volume in pod["spec"].get("volumes", []))
-            and key not in emptydir_accepted
-        ):
-            errors.add(f"Review emptyDir discard and list owner: {key}")
+        supported = owner is not None and owner["kind"] in {"Deployment", "StatefulSet", "Cluster"}
+        obj = controllers.get((owner["kind"], f"{ns}/{owner['name']}")) if supported else None
+        replicas = obj["spec"].get("instances" if owner["kind"] == "Cluster" else "replicas", 1) if obj else None
+        volumes = pod["spec"].get("volumes", [])
+        pdb_blockers = []
         for pdb in pdbs:
             if pdb["metadata"]["namespace"] != ns:
                 continue
             selector = pdb["spec"].get("selector")
-            if selector is not None and matches_selector(
-                pod["metadata"].get("labels", {}), selector
-            ):
+            if selector is not None and matches_selector(pod["metadata"].get("labels", {}), selector):
                 if pdb.get("status", {}).get("disruptionsAllowed", 0) < 1:
-                    errors.add(f"PDB blocks {key}: {identity(pdb)}")
+                    pdb_blockers.append(identity(pdb))
+        inventory.append({
+            "pod": identity(pod),
+            "node": node,
+            "owner": key,
+            "supported_controller": supported,
+            "controller_found": obj is not None,
+            "replicas": replicas,
+            "ready_nodes": sorted(ready_owner_nodes[key]),
+            "requires_downtime": (replicas is None or replicas < 2 or len(ready_owner_nodes[key]) < 2),
+            "emptydir_volumes": sorted(volume["name"] for volume in volumes if "emptyDir" in volume),
+            "pvc_claims": sorted(volume["persistentVolumeClaim"]["claimName"] for volume in volumes if "persistentVolumeClaim" in volume),
+            "hostpath_volumes": sorted(volume["name"] for volume in volumes if "hostPath" in volume),
+            "pdb_blockers": sorted(pdb_blockers),
+        })
+    return sorted(inventory, key=lambda entry: (entry["node"], entry["owner"], entry["pod"]))
+
+
+def check_eviction_policy(config, workers, pods, deployments, statefulsets, clusters):
+    """Identify all affected owners, singleton outages, emptyDir and PDB blockers."""
+    accepted = set(config["accepted_downtime"])
+    emptydir_accepted = set(config["accepted_emptydir"])
+    errors = set()
+    for entry in eviction_inventory(workers, pods, deployments, statefulsets, clusters):
+        key = entry["owner"]
+        if not entry["supported_controller"]:
+            errors.add(f"Unmanaged or job workload must finish/be resolved before drain: {key}")
+            continue
+        require(entry["controller_found"], f"Cannot establish controller for {key}")
+        if entry["requires_downtime"] and key not in accepted:
+            errors.add(f"Accept downtime or provide distributed ready replicas: {key}")
+        if entry["emptydir_volumes"] and key not in emptydir_accepted:
+            errors.add(f"Review emptyDir discard and list owner: {key}")
+        for pdb in entry["pdb_blockers"]:
+            errors.add(f"PDB blocks {key}: {pdb}")
     if errors:
         raise GateError("Eviction prerequisites:\n" + "\n".join(sorted(errors)))
 
@@ -511,6 +532,46 @@ def safe_to_stop(config, node):
     if mon_ids:
         ceph(config, "mon", "ok-to-stop", *sorted(set(mon_ids)))
     print(f"{node}: Ceph safe-to-stop passed for OSDs {osd_ids}, monitors {mon_ids}")
+
+
+def capture_check(check, *args):
+    """Capture a report-only gate without treating a blocker as an approval."""
+    output = io.StringIO()
+    try:
+        with redirect_stdout(output):
+            check(*args)
+    except (GateError, subprocess.TimeoutExpired, OSError) as error:
+        return {"passed": False, "detail": output.getvalue().strip(), "blocker": str(error)}
+    return {"passed": True, "detail": output.getvalue().strip(), "blocker": ""}
+
+
+def fleet_placement(config):
+    nodes = items("nodes")
+    pods = items("pods")
+    target_nodes = config["nodes"]
+    inventory = eviction_inventory(set(target_nodes), pods, items("deployments"), items("statefulsets"),
+                                   items("clusters.postgresql.cnpg.io"))
+    report = {"ceph_health": capture_check(storage, config), "nodes": {}}
+    for node in nodes:
+        name = node["metadata"]["name"]
+        if name not in target_nodes:
+            continue
+        entries = [entry for entry in inventory if entry["node"] == name]
+        worker = name in config["workers"]
+        report["nodes"][name] = {
+            "worker": worker,
+            "ready": ready(node),
+            "cordoned": node["spec"].get("unschedulable", False),
+            "ordinary_pods": entries,
+            "downtime_owners": sorted({entry["owner"] for entry in entries if entry["requires_downtime"]}),
+            "emptydir_owners": sorted({entry["owner"] for entry in entries if entry["emptydir_volumes"]}),
+            "emptydir_volumes": sorted({volume for entry in entries for volume in entry["emptydir_volumes"]}),
+            "static_pods": sorted(identity(pod) for pod in pods if pod["spec"].get("nodeName") == name
+                                  and "kubernetes.io/config.mirror" in pod["metadata"].get("annotations", {})),
+            "capacity": capture_check(check_request_headroom, nodes, pods, {name}) if worker else None,
+            "ceph_safe_to_stop": capture_check(safe_to_stop, config, name) if worker else None,
+        }
+    print(json.dumps(report, indent=2))
 
 
 def velero(config):
@@ -1241,6 +1302,7 @@ def main():
             "backup",
             "canary",
             "final-recovery",
+            "placement",
         ],
     )
     parser.add_argument("--config", default="{}", type=json.loads)
@@ -1257,6 +1319,8 @@ def main():
         canary(args.node)
     elif args.phase == "final-recovery":
         final_recovery(args.config)
+    elif args.phase == "placement":
+        fleet_placement(args.config)
     else:
         deadline = time.monotonic() + (600 if args.phase in {"after", "final"} else 0)
         while True:
