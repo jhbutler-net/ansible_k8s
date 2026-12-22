@@ -1,0 +1,65 @@
+---
+- name: Inspect the protected control-plane configuration and certificate health
+  ansible.builtin.include_tasks: ubuntu-control-plane-config.yaml
+  when: jb_maintenance_control_plane | bool
+
+- name: Inspect the reviewed worker preparation and existing stable package policy
+  ansible.builtin.include_tasks: ubuntu-worker-preparation.yaml
+  vars:
+    jb_maintenance_mode: inspect
+
+- name: Inspect the normal LTS offer and exact candidate pins including gVisor
+  ansible.builtin.include_tasks: ubuntu-release-upgrade.yaml
+  vars:
+    jb_maintenance_mode: inspect
+    jb_containerd_package: '{{ jb_worker_noble_containerd }}'
+    jb_release_gvisor_package: '{{ jb_worker_gvisor_package }}'
+
+- name: Verify the exact current source definitions and reviewed keyrings before the drain
+  become: true
+  ansible.builtin.script:
+    cmd: >-
+      {{ (playbook_dir ~ '/../scripts/ubuntu-joined-source-plan.py') | quote }}
+      --arch {{ jb_dpkg_arch }}
+      {{ "--no-gvisor" if jb_maintenance_control_plane | bool else ("--gvisor-date " ~ jb_worker_gvisor_package.split(".")[0]) }}
+  changed_when: false
+  register: jb_pilot_source_plan
+
+- name: Verify keyring identity against pre-pilot readback
+  become: true
+  ansible.builtin.stat:
+    path: '{{ item.key }}'
+    checksum_algorithm: sha256
+  loop: '{{ jb_joined_keyring_sha256 | dict2items }}'
+  register: jb_pilot_keyrings
+  failed_when: not jb_pilot_keyrings.stat.exists or jb_pilot_keyrings.stat.checksum != item.value
+
+- name: Require stable origins, supported firmware and valid root headroom for the start of the pilot
+  ansible.builtin.assert:
+    that:
+      - jb_release_offer.stdout is search('26\\.04\\.1 LTS')
+      - jb_stable_origins_before.stdout is not search('noble-proposed|resolute-proposed')
+      - jb_release_space.stdout_lines[1].split()[3] | int >= jb_cleanup_min_free_bytes | int
+      - not (inventory_hostname in groups.get('pi-workers', [])) or jb_eeprom_current | int >= jb_eeprom_minimum | int
+    fail_msg: Reconcile stable sources, firmware and root capacity before selecting the joined pilot.
+
+- name: Record inspected root free capacity for the pilot report
+  ansible.builtin.set_fact:
+    jb_cleanup_free_bytes: '{{ jb_release_space.stdout_lines[1].split()[3] | int }}'
+
+- name: Verify Kubernetes, API, etcd, capacity, workloads, storage, network and existing backup/restore before disruption
+  ansible.builtin.include_tasks: k8s-patch-gate.yaml
+  loop: >-
+    {{ jb_k8s_cluster_categories | reject("equalto", "node-state" if jb_pilot_resume_prelaunch | bool else "baseline") | list }}
+  loop_control:
+    loop_var: jb_k8s_gate_category
+  vars:
+    jb_k8s_gate_phase: before
+    jb_k8s_gate_node: '{{ inventory_hostname }}'
+    jb_k8s_gate_baseline: '{{ jb_cleanup_baseline_path | default("") }}'
+
+- name: Save the completed host and cluster preflight evidence
+  ansible.builtin.include_tasks: ubuntu-cleanup-report-write.yaml
+  vars:
+    jb_cleanup_report_phase: pilot-preflight
+    jb_cleanup_report_status: running

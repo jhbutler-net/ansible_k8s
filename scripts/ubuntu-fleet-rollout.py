@@ -51,10 +51,10 @@ def stage_policy(scope, node, master):
     return {**scope["jb_fleet_common"], **roles, **scope["jb_fleet_stage_vars"][node]}
 
 
-def valid_node(node, upgraded):
+def valid_node(node, upgraded, cordoned=False):
     info = node["status"]["nodeInfo"]
     return (
-        not node["spec"].get("unschedulable", False)
+        bool(node["spec"].get("unschedulable", False)) == cordoned
         and any(c["type"] == "Ready" and c["status"] == "True" for c in node["status"]["conditions"])
         and info["kubeletVersion"] == "v1.36.8"
         and (not upgraded or (info["osImage"] == "Ubuntu 26.04.1 LTS" and int(info["kernelVersion"].split(".")[0]) >= 7))
@@ -204,7 +204,23 @@ class Rollout:
                     and inputs.get("jb_cleanup_baseline_path") == original.get("original_baseline_path")):
                 raise FleetStop(f"Resume inputs differ from the original job and baseline for {node}")
             return "resume"
-        if valid_node(self.live_node(node), upgraded=False):
+        live = self.live_node(node)
+        if original and (
+            original.get("pilot_prelaunch_recoverable") is True
+            or ("pilot_prelaunch_recoverable" not in original and original.get("phase") == "pilot-drained"
+                and original.get("status") == "running")
+        ):
+            if not (original.get("worker") == node and original.get("approval") == self.args.approval
+                    and original.get("ubuntu_release") == "noble" and original.get("original_baseline_path")
+                    and valid_node(live, upgraded=False, cordoned=True)):
+                raise FleetStop(f"Prelaunch recovery checkpoint or live cordoned Noble state differs for {node}")
+            inputs = read_json(self.reports / node / "latest-pilot-resume-vars.json")
+            if (inputs.get("jb_pilot_async_job_id")
+                    or inputs.get("jb_cleanup_baseline_path") != original["original_baseline_path"]):
+                raise FleetStop(f"Prelaunch recovery inputs differ from the original baseline for {node}")
+            policy.update({"jb_pilot_resume_prelaunch": True, "jb_pilot_prelaunch_report_path": str(original_path)})
+            return "resume"
+        if valid_node(live, upgraded=False):
             return "apply"
         raise FleetStop(f"{node} was interrupted before a recoverable release job was recorded; inspect its saved checkpoint and recover the cordon before restarting")
 
