@@ -1,0 +1,80 @@
+---
+- name: Manage one time-limited owner SSH maintenance identity
+  hosts: masters:workers
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+  tasks:
+    - name: Require the exact owner-approved inventory target and generated public identity
+      ansible.builtin.assert:
+        that:
+          - ansible_play_hosts_all | length == 1
+          - inventory_hostname == jb_maintenance_key_host
+          - ansible_host == jb_maintenance_key_address
+          - jb_maintenance_key_mode in ['install', 'verify', 'remove']
+          - jb_maintenance_key_approval | length > 0
+          - jb_maintenance_key_run_id is match('^[a-f0-9]{32}$')
+          - jb_maintenance_key_expiry is match('^[0-9]{14}Z$')
+          - jb_maintenance_key_public is match('^ssh-ed25519 [A-Za-z0-9+/=]+ tinydev-maintenance-[a-f0-9]{32}-[a-f0-9]{32}$')
+          - ("tinydev-maintenance-" ~ jb_maintenance_key_run_id ~ "-") in jb_maintenance_key_public
+          - not ansible_check_mode
+
+    - name: Identify the existing authenticated owner account and host
+      ansible.builtin.setup:
+        gather_subset: [min]
+
+    - name: Require the inventory host and existing owner account without changing SSH configuration
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.hostname == inventory_hostname
+          - ansible_facts.user_id == jb_maintenance_key_user
+          - ansible_facts.user_id != 'root'
+          - ansible_facts.user_dir.startswith('/')
+
+    - name: Verify the existing account can perform the approved maintenance with sudo
+      become: true
+      ansible.builtin.command: id -u
+      changed_when: false
+      register: jb_maintenance_key_sudo
+      failed_when: jb_maintenance_key_sudo.rc != 0 or jb_maintenance_key_sudo.stdout | trim != '0'
+      when: jb_maintenance_key_mode != 'remove'
+
+    - name: Require the existing owner authorized keys file to be a regular file
+      ansible.builtin.stat:
+        path: '{{ ansible_facts.user_dir }}/.ssh/authorized_keys'
+        follow: false
+      register: jb_maintenance_key_authorized_file
+      failed_when: >-
+        (not jb_maintenance_key_authorized_file.stat.exists and jb_maintenance_key_mode != 'remove') or
+        (jb_maintenance_key_authorized_file.stat.exists and
+         (not jb_maintenance_key_authorized_file.stat.isreg or jb_maintenance_key_authorized_file.stat.pw_name != jb_maintenance_key_user))
+
+    - name: Install or verify only the generated expiring maintenance public key
+      ansible.posix.authorized_key:
+        user: '{{ jb_maintenance_key_user }}'
+        path: '{{ ansible_facts.user_dir }}/.ssh/authorized_keys'
+        key: '{{ jb_maintenance_key_public }}'
+        key_options: 'restrict,pty,expiry-time="{{ jb_maintenance_key_expiry }}"'
+        state: present
+        exclusive: false
+        manage_dir: false
+      check_mode: '{{ jb_maintenance_key_mode == "verify" }}'
+      register: jb_maintenance_key_install
+      when: jb_maintenance_key_mode != 'remove'
+
+    - name: Require the newly authenticated key has the exact installed expiry and restrictions
+      ansible.builtin.assert:
+        that: not jb_maintenance_key_install.changed
+      when: jb_maintenance_key_mode == 'verify'
+
+    - name: Revoke only the generated maintenance key while retaining existing owner keys
+      ansible.posix.authorized_key:
+        user: '{{ jb_maintenance_key_user }}'
+        path: '{{ ansible_facts.user_dir }}/.ssh/authorized_keys'
+        key: '{{ jb_maintenance_key_public }}'
+        state: absent
+        exclusive: false
+        manage_dir: false
+      when:
+        - jb_maintenance_key_mode == 'remove'
+        - jb_maintenance_key_authorized_file.stat.exists

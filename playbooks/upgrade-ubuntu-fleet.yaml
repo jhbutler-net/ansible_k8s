@@ -6,16 +6,18 @@
   vars:
     jb_fleet_mode: inspect
     jb_fleet_prior_run_stopped: false
+    jb_fleet_credential_hours: 24
     jb_fleet_report_root: '{{ lookup("ansible.builtin.env", "HOME") }}/.local/state/ansible-k8s/ubuntu-fleet/rollout'
   tasks:
     - name: Require an explicit approved fleet and separate control-plane outage scope for execution
       ansible.builtin.assert:
         that:
-          - jb_fleet_mode in ['inspect', 'apply', 'resume']
+          - jb_fleet_mode in ['inspect', 'apply', 'resume', 'cleanup-credential']
           - not ansible_check_mode
           - jb_fleet_mode == 'inspect' or jb_maintenance_approval | default('') | length > 0
           - jb_fleet_mode == 'inspect' or jb_control_plane_approval | default('') | length > 0
-          - jb_fleet_mode != 'resume' or jb_fleet_prior_run_stopped | bool
+          - jb_fleet_mode not in ['resume', 'cleanup-credential'] or jb_fleet_prior_run_stopped | bool
+          - jb_fleet_credential_hours | int >= 6 and jb_fleet_credential_hours | int <= 48
 
     - name: Report the persistent fleet progress and stage log directory
       ansible.builtin.debug:
@@ -27,7 +29,8 @@
           {{ ['uv', 'run', 'python', playbook_dir ~ '/../scripts/ubuntu-fleet-rollout.py',
               '--scope', playbook_dir ~ '/vars/ubuntu-fleet-rollout.yaml', '--mode', jb_fleet_mode,
               '--approval', jb_maintenance_approval | default(''), '--control-plane-approval', jb_control_plane_approval | default(''),
-              '--context', jb_cleanup_controller_context | default(''), '--state-root', jb_fleet_report_root] +
+              '--context', jb_cleanup_controller_context | default(''), '--state-root', jb_fleet_report_root,
+              '--credential-hours', jb_fleet_credential_hours | string] +
              (['--prior-run-stopped'] if jb_fleet_prior_run_stopped | bool else []) }}
         chdir: '{{ playbook_dir | dirname }}'
       changed_when: jb_fleet_mode != 'inspect'
