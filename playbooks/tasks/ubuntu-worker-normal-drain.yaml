@@ -43,6 +43,7 @@
   when:
     - item.status.phase not in ['Succeeded', 'Failed']
     - item.metadata.ownerReferences | default([]) | selectattr('kind', 'equalto', 'DaemonSet') | list | length == 0
+    - "'kubernetes.io/config.mirror' not in item.metadata.annotations | default({})"
 
 - name: Recheck Velero is idle immediately before eviction
   ansible.builtin.include_tasks: k8s-patch-gate.yaml

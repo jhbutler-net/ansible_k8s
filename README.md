@@ -65,7 +65,10 @@ scopes, approval records, before/after evidence, and interrupted-cleanup recover
 
 For fleet preparation after pilot acceptance, run the read-only
 `inspect-ubuntu-fleet.yaml` across `masters:workers` to save host/EFI and live
-workload/Ceph placement reports. Review the per-node evidence before each stage.
+workload/Ceph placement reports. The reviewed `upgrade-ubuntu-fleet.yaml` policy runs
+all remaining workers and the separately approved control-plane stage in serial,
+stopping on any incomplete recovery or unreviewed outage. See the Ubuntu runbook
+for the exact fleet inspect, apply and resume commands.
 
 For the joined ARM64/AMD64 pilot, use the inspect-by-default
 `upgrade-ubuntu-joined-worker.yaml` with the reviewed single-worker policy and

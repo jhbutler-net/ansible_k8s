@@ -44,7 +44,7 @@
       ansible.builtin.command:
         argv: [dpkg-query, -W, '-f=${Version}', '{{ item }}']
         expand_argument_vars: false
-      loop: [kubeadm, kubelet, kubectl, containerd.io, runsc]
+      loop: '{{ ["kubeadm", "kubelet", "kubectl", "containerd.io"] + (["runsc"] if jb_worker_gvisor_package | length > 0 else []) }}'
       changed_when: false
       register: jb_pilot_preboot_versions
       failed_when: >-
@@ -56,7 +56,9 @@
       ansible.builtin.command: apt-mark showhold
       changed_when: false
       register: jb_pilot_preboot_holds
-      failed_when: "['kubeadm', 'kubelet', 'kubectl', 'containerd.io', 'runsc'] | difference(jb_pilot_preboot_holds.stdout_lines) | length > 0"
+      failed_when: >-
+        (["kubeadm", "kubelet", "kubectl", "containerd.io"] + (["runsc"] if jb_worker_gvisor_package | length > 0 else []))
+        | difference(jb_pilot_preboot_holds.stdout_lines) | length > 0
 
     - name: Verify the preserved reviewed containerd configuration
       become: true

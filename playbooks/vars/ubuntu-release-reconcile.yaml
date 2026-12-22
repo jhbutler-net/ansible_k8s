@@ -1,6 +1,8 @@
 ---
 jb_maintenance_mode: inspect
 jb_reconcile_joined_worker: false
+jb_reconcile_joined_control_plane: false
+jb_reconcile_joined_host: '{{ jb_reconcile_joined_worker | bool or jb_reconcile_joined_control_plane | bool }}'
 jb_release_gvisor_package: ''
 jb_release_gvisor_date: "{{ jb_release_gvisor_package.split('.')[0] }}"
 jb_gvisor_keyring: /etc/apt/keyrings/gvisor.asc

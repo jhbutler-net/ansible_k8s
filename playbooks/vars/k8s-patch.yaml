@@ -119,6 +119,8 @@ jb_k8s_gate_config:
   singleton_databases: "{{ jb_k8s_singleton_databases }}"
   accepted_downtime: "{{ jb_k8s_accepted_downtime }}"
   accepted_emptydir: "{{ jb_k8s_accepted_emptydir }}"
+  accepted_emptydir_by_owner: "{{ jb_k8s_accepted_emptydir_by_owner | default(none) }}"
+  accepted_hostpath_by_owner: "{{ jb_k8s_accepted_hostpath_by_owner | default(none) }}"
   accepted_ceph_warnings: "{{ jb_k8s_accepted_ceph_warnings }}"
   ceph_command: "{{ jb_k8s_ceph_command }}"
   expected_bgp_peers: "{{ jb_k8s_expected_bgp_peers | int }}"

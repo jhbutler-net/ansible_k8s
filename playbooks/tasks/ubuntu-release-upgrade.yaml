@@ -6,7 +6,7 @@
   ansible.builtin.assert:
     that:
       - ansible_facts['architecture'] in ['aarch64', 'x86_64']
-      - not jb_membership.stat.exists or jb_release_gvisor_package is match('^[0-9]{8}[.][0-9]+$')
+      - not jb_membership.stat.exists or jb_maintenance_control_plane | default(false) | bool or jb_release_gvisor_package is match('^[0-9]{8}[.][0-9]+$')
       - >-
         ansible_facts['distribution_release'] == ('resolute' if jb_maintenance_mode == 'verify' else 'noble')
 
@@ -80,8 +80,8 @@
       - jb_containerd_package is match('^2\\.4\\.2-')
       - >-
         not jb_membership.stat.exists or
-        (jb_release_versions.results[4].stdout == jb_release_gvisor_package and
-         jb_release_runtime_packages | difference(jb_release_holds.stdout_lines) | length == 0)
+        (jb_release_runtime_packages | difference(jb_release_holds.stdout_lines) | length == 0 and
+         (jb_maintenance_control_plane | default(false) | bool or jb_release_versions.results[4].stdout == jb_release_gvisor_package))
     fail_msg: Align Kubernetes 1.36.8 and the reviewed runtime builds and holds first.
   when: jb_maintenance_mode in ['apply', 'verify']
 
@@ -340,13 +340,13 @@
       ansible.builtin.assert:
         that:
           - jb_release_runtime.stdout is search('SystemdCgroup\\s*=\\s*true')
-          - not jb_membership.stat.exists or 'io.containerd.runsc.v1' in jb_release_runtime.stdout
+          - not jb_membership.stat.exists or jb_maintenance_control_plane | default(false) | bool or 'io.containerd.runsc.v1' in jb_release_runtime.stdout
 
     - name: Verify installed gVisor binary on joined workers
       ansible.builtin.command: runsc --version
       register: jb_release_gvisor_version
       changed_when: false
-      when: jb_membership.stat.exists
+      when: jb_membership.stat.exists and not jb_maintenance_control_plane | default(false) | bool
 
 
     - name: Read joined node status without uncordoning

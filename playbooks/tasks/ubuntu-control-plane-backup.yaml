@@ -1,0 +1,109 @@
+---
+- name: Require the approved private off-host backup destination and control-plane scope
+  ansible.builtin.assert:
+    that:
+      - jb_maintenance_control_plane | bool
+      - jb_control_plane_approval | default('') | length > 0
+      - jb_control_plane_backup_root is match('^/[^/].*')
+      - not jb_control_plane_backup_root.startswith(playbook_dir | dirname)
+      - jb_control_plane_current_config is defined
+
+- name: Create protected off-host backup directory
+  delegate_to: localhost
+  become: false
+  ansible.builtin.file:
+    path: '{{ jb_control_plane_backup_root }}'
+    mode: '0700'
+    state: directory
+
+- name: Allocate distinct private control-plane backup directory
+  delegate_to: localhost
+  become: false
+  ansible.builtin.tempfile:
+    path: '{{ jb_control_plane_backup_root }}'
+    state: directory
+    prefix: ubuntu-control-plane-
+  register: jb_control_plane_backup_dir
+
+- name: Create and verify the fresh etcd snapshot, offline restore and host recovery archive
+  become: true
+  ansible.builtin.script:
+    cmd: >-
+      {{ (playbook_dir ~ '/../scripts/kubernetes-patch-gate.py') | quote }} backup
+      --directory {{ ('/var/backups/ubuntu-control-plane/' ~ (jb_control_plane_backup_dir.path | basename)) | quote }}
+      --config {{ jb_k8s_gate_config | combine({'host_release_recovery': true}) | to_json | quote }}
+    executable: /usr/bin/python3
+  changed_when: true
+  register: jb_control_plane_backup_result
+
+- name: Read remote protected recovery artifact checksums
+  become: true
+  ansible.builtin.stat:
+    path: '{{ item }}'
+    checksum_algorithm: sha256
+  loop:
+    - '/var/backups/ubuntu-control-plane/{{ jb_control_plane_backup_dir.path | basename }}/etcd.db'
+    - '/var/backups/ubuntu-control-plane/{{ jb_control_plane_backup_dir.path | basename }}/host-config.tar.gz'
+    - '{{ jb_cleanup_baseline_path }}'
+  register: jb_control_plane_remote_artifacts
+  failed_when: not jb_control_plane_remote_artifacts.stat.exists or not jb_control_plane_remote_artifacts.stat.isreg
+
+- name: Fetch protected artifacts including the original workload baseline
+  become: true
+  ansible.builtin.fetch:
+    src: '{{ item.item }}'
+    dest: '{{ jb_control_plane_backup_dir.path }}/{{ item.item | basename }}'
+    flat: true
+    validate_checksum: true
+  loop: '{{ jb_control_plane_remote_artifacts.results }}'
+  no_log: true
+
+- name: Restrict private off-host recovery artifact permissions
+  delegate_to: localhost
+  become: false
+  ansible.builtin.file:
+    path: '{{ jb_control_plane_backup_dir.path }}/{{ item.item | basename }}'
+    mode: '0600'
+    state: file
+  loop: '{{ jb_control_plane_remote_artifacts.results }}'
+  no_log: true
+
+- name: Verify the fetched artifact checksums match the host snapshot and backup
+  delegate_to: localhost
+  become: false
+  ansible.builtin.stat:
+    path: '{{ jb_control_plane_backup_dir.path }}/{{ item.item | basename }}'
+    checksum_algorithm: sha256
+  loop: '{{ jb_control_plane_remote_artifacts.results }}'
+  register: jb_control_plane_local_artifacts
+  failed_when: jb_control_plane_local_artifacts.stat.checksum | default('') != item.stat.checksum
+  no_log: true
+
+- name: Record original control-plane configuration and checksum-verified recovery inputs
+  ansible.builtin.set_fact:
+    jb_control_plane_checkpoint_path: '{{ jb_control_plane_backup_dir.path }}/checkpoint.json'
+    jb_control_plane_original_config: '{{ jb_control_plane_current_config }}'
+    jb_control_plane_checkpoint:
+      node: '{{ inventory_hostname }}'
+      approval: '{{ jb_control_plane_approval }}'
+      baseline_path: '{{ jb_cleanup_baseline_path }}'
+      config: '{{ jb_control_plane_current_config }}'
+      artifact_sha256: >-
+        {{ dict(jb_control_plane_local_artifacts.results | map(attribute='stat.path')
+           | zip(jb_control_plane_local_artifacts.results | map(attribute='stat.checksum'))) }}
+      backup_verified_utc: '{{ now(utc=true, fmt="%Y-%m-%dT%H:%M:%SZ") }}'
+      backup_verification: '{{ jb_control_plane_backup_result.stdout_lines }}'
+
+- name: Save the original private control-plane checkpoint for any resume
+  delegate_to: localhost
+  become: false
+  ansible.builtin.copy:
+    dest: '{{ jb_control_plane_checkpoint_path }}'
+    content: '{{ jb_control_plane_checkpoint | to_nice_json }}'
+    mode: '0600'
+
+- name: Persist verified backup evidence before beginning the approved outage
+  ansible.builtin.include_tasks: ubuntu-cleanup-report-write.yaml
+  vars:
+    jb_cleanup_report_phase: control-plane-backup-verified
+    jb_cleanup_report_status: running

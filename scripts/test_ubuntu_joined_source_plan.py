@@ -57,6 +57,17 @@ class JoinedSourcePlanTests(unittest.TestCase):
         (self.sources / spec["canonical"]).write_text(PLAN.canonical(spec).replace("Suites: resolute", "Suites: noble") + "Enabled: no\n")
         self.assertEqual(len(PLAN.plan(self.root, self.arch, self.date)["previous_sources"]), 1)
 
+    def test_control_plane_keeps_only_docker_and_kubernetes_sources(self):
+        for name in ("docker", "kubernetes"):
+            spec = PLAN.source_specs("amd64", self.date)[name]
+            (self.sources / spec["canonical"]).write_text(PLAN.canonical(spec))
+        plan = PLAN.plan(self.root, "amd64", None)
+        self.assertEqual(len(plan["desired_sources"]), 2)
+        self.assertEqual(plan["previous_sources"], [])
+        (self.sources / "gvisor.sources").write_text(PLAN.canonical(self.specs["gvisor"]))
+        with self.assertRaisesRegex(ValueError, "Unexpected gVisor"):
+            PLAN.plan(self.root, "amd64", None)
+
     def test_competing_source_is_refused(self):
         (self.sources / "custom.sources").write_text(PLAN.canonical(self.specs["docker"]))
         with self.assertRaisesRegex(ValueError, "competing"):

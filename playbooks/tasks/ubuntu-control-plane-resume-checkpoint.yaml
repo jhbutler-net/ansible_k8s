@@ -1,0 +1,36 @@
+---
+- name: Require the original protected control-plane recovery checkpoint
+  ansible.builtin.assert:
+    that:
+      - jb_control_plane_checkpoint_path | default('') | length > 0
+      - jb_control_plane_checkpoint_path.startswith(jb_control_plane_backup_root ~ '/ubuntu-control-plane-')
+      - jb_control_plane_checkpoint_path.endswith('/checkpoint.json')
+
+- name: Read the original control-plane recovery checkpoint
+  ansible.builtin.set_fact:
+    jb_control_plane_checkpoint: '{{ lookup("ansible.builtin.file", jb_control_plane_checkpoint_path) | from_json }}'
+
+- name: Require the original approved control-plane backup and baseline identity
+  ansible.builtin.assert:
+    that:
+      - jb_control_plane_checkpoint.node == inventory_hostname
+      - jb_control_plane_checkpoint.approval == jb_control_plane_approval
+      - jb_control_plane_checkpoint.baseline_path == jb_cleanup_baseline_path
+      - jb_control_plane_checkpoint.artifact_sha256 | length == 3
+
+- name: Verify the original off-host snapshot, configuration and baseline remain intact
+  delegate_to: localhost
+  become: false
+  ansible.builtin.stat:
+    path: '{{ item.key }}'
+    checksum_algorithm: sha256
+  loop: '{{ jb_control_plane_checkpoint.artifact_sha256 | dict2items }}'
+  register: jb_control_plane_resume_artifact
+  failed_when: >-
+    not jb_control_plane_resume_artifact.stat.exists or not jb_control_plane_resume_artifact.stat.isreg or
+    jb_control_plane_resume_artifact.stat.mode != '0600' or jb_control_plane_resume_artifact.stat.checksum != item.value
+  no_log: true
+
+- name: Restore original configuration verification inputs from the protected checkpoint
+  ansible.builtin.set_fact:
+    jb_control_plane_original_config: '{{ jb_control_plane_checkpoint.config }}'

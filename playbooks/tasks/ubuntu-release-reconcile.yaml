@@ -6,9 +6,10 @@
   ansible.builtin.assert:
     that:
       - jb_maintenance_mode in ['inspect', 'apply']
-      - jb_membership.stat.exists == (jb_reconcile_joined_worker | bool)
+      - jb_membership.stat.exists == (jb_reconcile_joined_host | bool)
       - not jb_reconcile_joined_worker | bool or jb_release_gvisor_package is match('^[0-9]{8}[.][0-9]+$')
-      - not jb_reconcile_joined_worker | bool or jb_kubernetes_keyring == '/etc/apt/keyrings/k8s.asc'
+      - not jb_reconcile_joined_host | bool or jb_kubernetes_keyring == '/etc/apt/keyrings/k8s.asc'
+      - not jb_reconcile_joined_control_plane | bool or jb_maintenance_control_plane | default(false) | bool
       - ansible_facts['distribution_release'] == 'resolute'
       - ansible_facts['architecture'] in ['aarch64', 'x86_64']
       - jb_containerd_package is match('^2\\.4\\.2-.*ubuntu\\.26\\.04.*resolute$')
@@ -114,27 +115,27 @@
   loop: '{{ jb_reconcile_keys.results }}'
   loop_control:
     label: '{{ item.item }}'
-  when: jb_reconcile_joined_worker | bool
+  when: jb_reconcile_joined_host | bool
 
 - name: Read the joined worker source reconciliation plan without changing sources
   become: true
   ansible.builtin.script:
     cmd: >-
       {{ (playbook_dir ~ '/../scripts/ubuntu-joined-source-plan.py') | quote }}
-      --arch {{ jb_dpkg_arch }} --gvisor-date {{ jb_release_gvisor_date }}
+      --arch {{ jb_dpkg_arch }} {{ ("--gvisor-date " ~ jb_release_gvisor_date) if jb_reconcile_joined_worker | bool else "--no-gvisor" }}
   register: jb_reconcile_joined_plan
   changed_when: false
-  when: jb_reconcile_joined_worker | bool
+  when: jb_reconcile_joined_host | bool
 
 - name: Set the source definitions reviewed for this exact host scope
   ansible.builtin.set_fact:
     jb_reconcile_sources: >-
-      {{ (jb_reconcile_joined_plan.stdout | from_json).desired_sources if jb_reconcile_joined_worker | bool else jb_reconcile_spare_sources }}
+      {{ (jb_reconcile_joined_plan.stdout | from_json).desired_sources if jb_reconcile_joined_host | bool else jb_reconcile_spare_sources }}
     jb_reconcile_joined_previous_sources: >-
-      {{ (jb_reconcile_joined_plan.stdout | from_json).previous_sources if jb_reconcile_joined_worker | bool else [] }}
+      {{ (jb_reconcile_joined_plan.stdout | from_json).previous_sources if jb_reconcile_joined_host | bool else [] }}
 
 - name: Validate the original unjoined-host source definitions
-  when: not jb_reconcile_joined_worker | bool
+  when: not jb_reconcile_joined_host | bool
   block:
     - name: Locate active APT source files
       ansible.builtin.find:
@@ -224,7 +225,7 @@
   block:
     - name: Preserve and disable exact reviewed prior joined-worker definitions
       ansible.builtin.include_tasks: ubuntu-joined-source-backups.yaml
-      when: jb_reconcile_joined_worker | bool
+      when: jb_reconcile_joined_host | bool
 
     - name: Write reviewed DEB822 source definitions without modifying disabled originals
       become: true
@@ -353,7 +354,7 @@
       ansible.builtin.assert:
         that:
           - ansible_facts.services['containerd.service'].state == 'running'
-          - not jb_reconcile_joined_worker | bool or ansible_facts.services['kubelet.service'].state == 'running'
+          - not jb_reconcile_joined_host | bool or ansible_facts.services['kubelet.service'].state == 'running'
 
     - name: Check package configuration after the runtime transaction
       ansible.builtin.command: dpkg --audit

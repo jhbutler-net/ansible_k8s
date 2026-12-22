@@ -11,6 +11,10 @@
       approval: '{{ jb_maintenance_approval | default("") }}'
       native_gc_approval: '{{ jb_cleanup_gc_approval | default("") }}'
       pilot_recovery_path: '{{ jb_pilot_recovery_path | default("") }}'
+      fleet_run_id: '{{ jb_fleet_run_id | default("") }}'
+      pilot_control_plane_checkpoint: '{{ jb_control_plane_checkpoint_path | default("") }}'
+      pilot_control_plane_config: '{{ jb_control_plane_current_config | default({}) }}'
+      pilot_control_plane_backup: '{{ jb_control_plane_checkpoint | default({}) }}'
       ubuntu_release: '{{ ansible_facts.distribution_release | default("") }}'
       running_kernel: '{{ ansible_facts.kernel | default("") }}'
       pilot_containerd_sha256: '{{ jb_release_containerd_config.stat.checksum | default(jb_worker_config.stat.checksum | default("")) }}'
@@ -110,7 +114,9 @@
     content: >-
       {{ {'jb_cleanup_baseline_path': jb_cleanup_report_summary.original_baseline_path}
          | combine({'jb_pilot_async_job_id': jb_cleanup_report_summary.pilot_release_async_job_id}
-                   if jb_cleanup_report_summary.pilot_release_async_job_id | length > 0 else {}) | to_nice_json }}
+                   if jb_cleanup_report_summary.pilot_release_async_job_id | length > 0 else {})
+         | combine({'jb_control_plane_checkpoint_path': jb_control_plane_checkpoint_path}
+                   if jb_control_plane_checkpoint_path | default('') | length > 0 else {}) | to_nice_json }}
   loop:
     - '{{ jb_cleanup_report_dir.path }}/pilot-resume-vars.json'
     - '{{ jb_cleanup_report_host_dir }}/latest-pilot-resume-vars.json'
