@@ -301,6 +301,34 @@ uv run ansible-playbook -i cluster.yaml playbooks/upgrade-ubuntu-joined-worker.y
 
 The final evidence is in `latest-pilot-apply.json` or `latest-pilot-resume.json` for worker7. Require success, actual Resolute/Linux 7.0+, all five holds, gVisor DNS, RBD recovery, original PVC identities, all Ceph OSDs up/in with active+clean PGs, and affected workload recovery. If the node fails to boot, use the console-based recovery path and preserve its existing OSD disks and identity. Review the two pilot outcomes with Joel before authorizing any fleet rollout.
 
+### AMD64 EFI installation-device checks and failed package recovery
+
+An AMD64 UEFI release transition requires the configured GRUB EFI installation devices to exist, point to FAT EFI System Partitions and include the mounted `/boot/efi` partition. The release playbook checks these before applying the upgrade and again during release verification. Inspect the current EFI boot identity and package configuration on the AMD64 hosts with:
+
+```sh
+uv run ansible-playbook -i cluster.yaml playbooks/inspect-ubuntu-efi.yaml \
+  --limit 'x64-masters:x64-workers'
+```
+
+Each host's read-only evidence is saved under `~/.local/state/ansible-k8s/ubuntu-efi/<host>/latest-inspect.json`. Review any missing GRUB installation-device alias before authorizing a release or kernel package operation. The inspection also reports the actual mounted partition, firmware BootCurrent entry, current by-id aliases, signed GRUB and shim package state, package locks and repair simulation. A stale device path can survive a disk replacement or hardware migration in the GRUB debconf installation selection, as recorded in [Ubuntu bug 1891721](https://bugs.launchpad.net/ubuntu/+source/grub2/+bug/1891721).
+
+Worker7's original release job returned rc=1 while configuring `grub-efi-amd64-signed` and `shim-signed` because `/var/lib/grub/esp` referred to the missing `/dev/disk/by-id/scsi-0ATA_RS512GSSD310_EC120202A002359-part1`. The actual system reached Resolute userspace while still running the old kernel. The resume guard correctly stopped before reboot. Leave the worker running and cordoned, and run the EFI inspection limited to worker7. Review the exact persistent EFI partition alias and GPT PARTUUID against the mounted ESP and current firmware boot entry, confirm the recovery console, and record the approved repair under #387.
+
+For this specific failed release transaction, pass the reviewed EFI recovery values to the original pilot resume command. `jb_pilot_efi_recovery` must be explicitly enabled, with `jb_pilot_efi_recovery_approval`, `jb_pilot_efi_stale_device`, `jb_pilot_efi_expected_device` and `jb_pilot_efi_expected_partuuid` set to the approved evidence. Supply those values through a reviewed per-worker extra-vars file. The resume requires the same original job and original workload baseline. A different exit code or failure message stops the run. The recovery validates the actual mounted EFI partition and firmware entry before any write, saves root-owned copies of the original GRUB selection, menu and Ubuntu ESP files, corrects the reviewed stale installation and disk-change selections, configures only the pending signed GRUB and shim packages, and regenerates the boot menu. It requires a clean package audit, dependency repair simulation, valid EFI selection, Linux 7 boot menu and bootloader files before the standard kernel reboot and remaining workload recovery. Persistent recovery checkpoints retain the original rc=1, repair approval, before/after readback and backup path.
+
+The owner inspection on worker7 verified `/dev/sda1` is the mounted FAT EFI System Partition, referenced by fstab UUID `E573-A091` and the current Ubuntu firmware entry with GPT PARTUUID `abbad7ff-38f0-4412-b982-85c4f0c78705`. The SSD's new stable alias is `/dev/disk/by-id/ata-RS512GSSD310_EC120202A002359-part1`. Both GRUB selection fields have been reviewed. Only the signed GRUB and shim packages remain unconfigured; the APT repair simulation proposes no installations or removals. The five holds and installed Linux 7.0.0-48-generic kernel remain intact. After owner review and merge of the exact recovery revision, execute:
+
+```sh
+uv run ansible-playbook -i cluster.yaml playbooks/upgrade-ubuntu-joined-worker.yaml \
+  --limit k8s-worker7 \
+  -e @playbooks/vars/ubuntu-pilot-worker7.yaml \
+  -e @playbooks/vars/ubuntu-pilot-worker7-efi-recovery.yaml \
+  -e jb_pilot_mode=resume -e jb_pilot_prior_run_stopped=true \
+  -e @"$HOME/.local/state/ansible-k8s/ubuntu-cleanup/k8s-worker7/latest-pilot-resume-vars.json" \
+  -e jb_maintenance_approval=https://github.com/jhbutler-net/BareMetalK8s/issues/387 \
+  -e jb_pilot_efi_recovery_approval=https://github.com/jhbutler-net/BareMetalK8s/issues/387
+```
+
 ## Joined workloads and control plane
 
 Use `cluster.yaml` and limit to one current worker. All host checks above apply and the owner must perform availability prerequisites for every stage. After verified host boot, confirm API readiness and fresh node Lease, Cilium agents and health before uncordon. Verify Ceph quorum, OSD up/in and all PGs active+clean, no new warnings, CSI controller/node readiness, DNS, service connectivity and BGP peers/Gateway traffic. Joel checks the node's gVisor runtime if labelled enabled using an explicitly targeted smoke workload, then an RBD disposable PVC provision/attach/write/read/remount and snapshot recovery on both pilot architectures. Where scheduling is required, owner authorizes uncordon after host and infrastructure gates, then verifies actual workloads, consumer/data recovery and backup. Stop and isolate if any check fails. Re-evaluate availability, including singleton databases, Prometheus temporary data and pod placements before each next worker. Refer to the existing [Kubernetes patch runbook](kubernetes-1.36-patch-alignment.md) for detailed baseline commands and recovery gates, using fresh stage-specific decisions and no temporary patch exceptions.

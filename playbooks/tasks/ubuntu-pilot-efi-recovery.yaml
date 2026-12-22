@@ -1,0 +1,155 @@
+---
+- name: Inspect the booted EFI system and original failed package transaction
+  become: true
+  ansible.builtin.script:
+    cmd: "{{ (playbook_dir ~ '/../scripts/ubuntu-efi-inspect.py') | quote }}"
+    executable: /usr/bin/python3
+  changed_when: false
+  register: jb_efi_recovery_inspection
+
+- name: Record the current EFI identity and package state
+  ansible.builtin.set_fact:
+    jb_efi_recovery_before: '{{ jb_efi_recovery_inspection.stdout | from_json }}'
+    jb_efi_recovery_packages: [grub-efi-amd64-signed, shim-signed]
+
+- name: Require the reviewed EFI partition, stable alias and currently booted firmware entry
+  ansible.builtin.assert:
+    that:
+      - jb_pilot_efi_recovery_approval | default('') | length > 0
+      - jb_efi_recovery_before.uefi_booted | bool
+      - jb_efi_recovery_before.esp_partition.fstype | default('') == 'vfat'
+      - jb_efi_recovery_before.esp_partition.parttype | default('') | lower == 'c12a7328-f81f-11d2-ba4b-00a0c93ec93b'
+      - jb_efi_recovery_before.esp_partition.partuuid | default('') | lower == jb_pilot_efi_expected_partuuid | lower
+      - jb_efi_recovery_before.boot_current_partuuid == jb_pilot_efi_expected_partuuid | lower
+      - jb_pilot_efi_expected_device in jb_efi_recovery_before.esp_by_id
+      - jb_efi_recovery_before.esp_fstab_sources == [jb_efi_recovery_before.esp_source]
+      - jb_efi_recovery_before.grub_debconf.rc == 0
+      - >-
+        jb_efi_recovery_before.grub_install_devices | map(attribute='path') | list
+        in [[jb_pilot_efi_stale_device], [jb_pilot_efi_expected_device]]
+      - >-
+        jb_efi_recovery_before.grub_install_devices_disks_changed
+        | difference([jb_pilot_efi_stale_device, jb_pilot_efi_expected_device]) | length == 0
+      - >-
+        (jb_efi_recovery_before.grub_install_devices | map(attribute='path') | list == [jb_pilot_efi_expected_device]) or
+        not jb_efi_recovery_before.grub_install_devices[0].exists | bool
+      - jb_efi_recovery_before.package_locks.rc == 1
+      - jb_efi_recovery_before.package_state_query_rc == 0
+      - jb_efi_recovery_before.pending_packages | difference(jb_efi_recovery_packages) | length == 0
+      - jb_efi_recovery_before.apt_repair_simulation.rc == 0
+      - jb_efi_recovery_before.apt_repair_simulation.stdout is not search('(?m)^(Inst|Remv) ')
+    fail_msg: >-
+      The live EFI boot partition, approved stale selection, package state or firmware entry differs from the reviewed recovery.
+      Rerun inspect-ubuntu-efi.yaml and review the saved report before retrying.
+
+- name: Save validated EFI recovery evidence before touching the bootloader selection
+  ansible.builtin.include_tasks: ubuntu-cleanup-report-write.yaml
+  vars:
+    jb_cleanup_report_phase: pilot-efi-recovery-inspected
+    jb_cleanup_report_status: running
+
+- name: Allocate a private root-owned EFI configuration backup directory
+  become: true
+  ansible.builtin.tempfile:
+    state: directory
+    path: /var/tmp
+    prefix: ubuntu-efi-recovery-
+  register: jb_efi_recovery_backup
+
+- name: Save the debconf database and existing GRUB menu as private recovery copies
+  become: true
+  ansible.builtin.copy:
+    src: '{{ item }}'
+    dest: '{{ jb_efi_recovery_backup.path }}/{{ item | basename }}'
+    remote_src: true
+    owner: root
+    group: root
+    mode: '0600'
+  loop: [/var/cache/debconf/config.dat, /boot/grub/grub.cfg]
+
+- name: Archive the existing Ubuntu EFI bootloader files on the verified mounted ESP
+  become: true
+  ansible.builtin.command:
+    argv: [tar, --directory, /boot/efi, --create, --file, '{{ jb_efi_recovery_backup.path }}/ubuntu-esp.tar', EFI/ubuntu]
+  changed_when: true
+
+- name: Save the original bootloader backup location before repair
+  ansible.builtin.include_tasks: ubuntu-cleanup-report-write.yaml
+  vars:
+    jb_cleanup_report_phase: pilot-efi-recovery-backup
+    jb_cleanup_report_status: running
+
+- name: Replace the reviewed stale GRUB installation and disk-change selections with the verified EFI partition
+  become: true
+  ansible.builtin.command:
+    argv: [debconf-set-selections]
+    stdin: |
+      grub-efi-amd64 grub-efi/install_devices multiselect {{ jb_pilot_efi_expected_device }}
+      grub-efi-amd64 grub-efi/install_devices_disks_changed multiselect {{ jb_pilot_efi_expected_device }}
+  changed_when: true
+  when: >-
+    jb_efi_recovery_before.grub_install_devices | map(attribute='path') | list != [jb_pilot_efi_expected_device] or
+    jb_efi_recovery_before.grub_install_devices_disks_changed != [jb_pilot_efi_expected_device]
+
+- name: Configure only pending signed GRUB and shim packages
+  become: true
+  ansible.builtin.command:
+    argv: '{{ ["dpkg", "--configure"] + (jb_efi_recovery_packages | select("in", jb_efi_recovery_before.pending_packages) | list) }}'
+  environment:
+    LC_ALL: C
+    DEBIAN_FRONTEND: noninteractive
+  changed_when: true
+  when: jb_efi_recovery_before.pending_packages | length > 0
+
+- name: Regenerate the GRUB menu for the installed Resolute kernel
+  become: true
+  ansible.builtin.command: update-grub
+  changed_when: true
+
+- name: Read back the repaired bootloader, boot files and package state before reboot
+  become: true
+  ansible.builtin.script:
+    cmd: "{{ (playbook_dir ~ '/../scripts/ubuntu-efi-inspect.py') | quote }}"
+    executable: /usr/bin/python3
+  changed_when: false
+  register: jb_efi_recovery_verification
+
+- name: Record the post-repair EFI evidence
+  ansible.builtin.set_fact:
+    jb_efi_recovery_after: '{{ jb_efi_recovery_verification.stdout | from_json }}'
+
+- name: Require valid signed bootloader packages, EFI identity and a bootable Linux 7 menu
+  ansible.builtin.assert:
+    that:
+      - jb_efi_recovery_after.preflight_errors | length == 0
+      - jb_efi_recovery_after.boot_current_partuuid == jb_pilot_efi_expected_partuuid | lower
+      - jb_efi_recovery_after.esp_partition.partuuid | lower == jb_pilot_efi_expected_partuuid | lower
+      - jb_efi_recovery_after.grub_install_devices | map(attribute='path') | list == [jb_pilot_efi_expected_device]
+      - jb_efi_recovery_after.grub_install_devices_disks_changed | difference([jb_pilot_efi_expected_device]) | length == 0
+      - jb_efi_recovery_after.package_state_query_rc == 0
+      - jb_efi_recovery_after.pending_packages | length == 0
+      - jb_efi_recovery_after.packages.stdout is search('(?m)^ii\\s+grub-efi-amd64-signed ')
+      - jb_efi_recovery_after.packages.stdout is search('(?m)^ii\\s+shim-signed ')
+      - jb_efi_recovery_after.dpkg_audit.rc == 0
+      - jb_efi_recovery_after.dpkg_audit.stdout | length == 0
+      - jb_efi_recovery_after.apt_repair_simulation.rc == 0
+      - jb_efi_recovery_after.apt_repair_simulation.stdout is not search('(?m)^(Inst|Remv|Conf) ')
+      - jb_efi_recovery_after.grub_config_check.rc == 0
+      - jb_efi_recovery_after.grub_kernel_entries | select('match', '^linux\\s+.*vmlinuz-7\\.') | list | length > 0
+      - jb_efi_recovery_after.grub_kernel_entries | select('match', '^initrd\\s+.*initrd\\.img-7\\.') | list | length > 0
+      - "'/boot/efi/EFI/ubuntu/shimx64.efi' in jb_efi_recovery_after.esp_ubuntu_files"
+      - "'/boot/efi/EFI/ubuntu/grubx64.efi' in jb_efi_recovery_after.esp_ubuntu_files"
+      - jb_efi_recovery_after.holds.stdout == jb_efi_recovery_before.holds.stdout
+    fail_msg: >-
+      EFI repairs did not meet the boot and package verification gates. Keep the worker cordoned and running;
+      inspect the saved recovery evidence and root-owned backup before taking further action.
+
+- name: Record successful completion of the specific EFI package recovery
+  ansible.builtin.set_fact:
+    jb_efi_recovery_completed: true
+
+- name: Save the verified EFI recovery checkpoint before any reboot
+  ansible.builtin.include_tasks: ubuntu-cleanup-report-write.yaml
+  vars:
+    jb_cleanup_report_phase: pilot-efi-recovery-verified
+    jb_cleanup_report_status: running
