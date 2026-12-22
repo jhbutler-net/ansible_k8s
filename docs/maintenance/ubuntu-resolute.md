@@ -339,7 +339,29 @@ uv run ansible-playbook -i cluster.yaml playbooks/inspect-ubuntu-fleet.yaml --li
 
 The audit writes the complete host reports to `~/.local/state/ansible-k8s/ubuntu-fleet/<host>/latest-inspect.json`, AMD64 EFI reports to `~/.local/state/ansible-k8s/ubuntu-efi/<host>/latest-inspect.json`, and the current ordinary-pod owners, per-node ready replica distribution, PVC/emptyDir/hostPath references, PDB blockers, aggregate capacity and Ceph safe-to-stop results to `~/.local/state/ansible-k8s/ubuntu-fleet/latest-placement.json`. A reported blocker or stale/missing host report requires review. The report is a snapshot, so re-run the placement check before selecting the next worker and the exact joined worker inspect/apply immediately before disruption.
 
-Worker1 was the lowest-disruption candidate after both pilots, with only active DaemonSets observed. Worker2 hosted Matomo; worker3 hosts one Ceph monitor and 1Password Connect; worker5 hosts the ESO webhook/cert controller and several singletons; workers6 and 8 host both monitors/OSDs and concentrated workloads. Recheck all placements after each drain. The exact per-worker availability, emptyDir, package/keyring/config and recovery policy must be reviewed before invoking the existing one-worker upgrade. Do not use the control-plane outage as a normal worker stage. Keep Cilium, ESO, KSM, Kubernetes 1.36.8, gVisor and Ceph/CSI recovery gates active throughout.
+The full owner audit on 22 December confirmed all seven outstanding hosts offer the normal 26.04.1 release, all are stable-source Noble with clean package configuration, exact Kubernetes and runtime pins, and at least 15 GiB root headroom. All four remaining Pi workers meet the minimum EEPROM date; the AMD64 control plane and workers6/8 have valid current EFI installation selections. Worker4's Resolute firmware package offers a newer EEPROM, suitable for a separate approved firmware maintenance window. All workers met aggregate request headroom and Ceph safe-to-stop in the placement report. Its initial Ceph-health result incorrectly omitted the three accepted CephX warnings; the corrected audit config passes the reviewed warning allowance explicitly and continues to block any new warning. Re-run the full health gate in each worker preflight.
+
+Joel confirmed physical access and an accepted OS reimage/reprovision path for all workers irrespective of architecture, preserving persistent data and the existing Ceph monitor and OSD disks and identities. Worker6 and worker8 also have accepted remote console where available. This approval covers recovery planning; every stage still requires its reviewed workload, temporary data and capacity scope. The single control plane's recovery and outage are separately reviewed.
+
+Worker1 was selected as the first remaining worker, with only active DaemonSets, 18.82 GiB root headroom, current EEPROM and no approved singleton downtime or ordinary temporary-data discard. Worker2 hosted Matomo; worker3 hosts one Ceph monitor and 1Password Connect; worker5 hosts the ESO webhook/cert controller and several singletons; workers6 and 8 host both monitors/OSDs and concentrated workloads. Recheck all placements after each drain. The exact per-worker availability, emptyDir, package/keyring/config and recovery policy must be reviewed before invoking the existing one-worker upgrade. Keep Cilium, ESO, KSM, Kubernetes 1.36.8, gVisor and Ceph/CSI recovery gates active throughout.
+
+Run the worker1 owner inspection using the reviewed scope:
+
+```sh
+uv run ansible-playbook -i cluster.yaml playbooks/upgrade-ubuntu-joined-worker.yaml \
+  --limit k8s-worker1 -e @playbooks/vars/ubuntu-fleet-worker1.yaml
+```
+
+Review the saved `~/.local/state/ansible-k8s/ubuntu-cleanup/k8s-worker1/latest-pilot-inspect.json` before proceeding with the approved operation under #389:
+
+```sh
+uv run ansible-playbook -i cluster.yaml playbooks/upgrade-ubuntu-joined-worker.yaml \
+  --limit k8s-worker1 -e @playbooks/vars/ubuntu-fleet-worker1.yaml \
+  -e jb_pilot_mode=apply \
+  -e jb_maintenance_approval=https://github.com/jhbutler-net/BareMetalK8s/issues/389
+```
+
+The original report and job ID resume workflow apply to fleet workers as well. After worker1, require its complete recovery report and live Ceph/workload recovery before selecting the next worker from fresh placement.
 
 ## Joined workloads and control plane
 
