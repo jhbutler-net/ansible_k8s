@@ -4,6 +4,10 @@
   gather_facts: true
   vars_files:
     - vars/k8s.yaml
+  vars:
+    jb_ubuntu_report_root: '{{ lookup("ansible.builtin.env", "HOME") }}/.local/state/ansible-k8s/ubuntu-fleet'
+    ansible_ssh_timeout: 30
+    ansible_ssh_args: '-C -o ControlMaster=auto -o ControlPersist=600s -o ServerAliveInterval=30 -o ServerAliveCountMax=3'
   tasks:
     - name: Read installed Kubernetes and runtime package versions
       ansible.builtin.command:
@@ -75,6 +79,17 @@
         checksum_algorithm: sha256
       register: jb_ubuntu_config
 
+    - name: Inspect existing signed repository keyring checksums
+      become: true
+      ansible.builtin.stat:
+        path: '{{ item }}'
+        checksum_algorithm: sha256
+      loop:
+        - /etc/apt/keyrings/containerd.asc
+        - /etc/apt/keyrings/k8s.asc
+        - /etc/apt/keyrings/gvisor.asc
+      register: jb_ubuntu_keyrings
+
     - name: Inspect effective containerd runtime configuration
       become: true
       ansible.builtin.command: containerd config dump
@@ -108,9 +123,16 @@
       register: jb_ubuntu_offer
       when: ansible_facts['distribution_release'] == 'noble'
 
-    - name: Report host preflight evidence
-      ansible.builtin.debug:
-        msg:
+    - name: Inspect package configuration health
+      ansible.builtin.command: dpkg --audit
+      changed_when: false
+      register: jb_ubuntu_audit
+
+    - name: Collect host preflight evidence for the persistent report
+      ansible.builtin.set_fact:
+        jb_ubuntu_report:
+          inspected_utc: '{{ now(utc=true, fmt="%Y-%m-%dT%H:%M:%SZ") }}'
+          inventory_host: '{{ inventory_hostname }}'
           hostname: '{{ ansible_facts.hostname }}'
           architecture: '{{ ansible_facts.architecture }}'
           release: '{{ ansible_facts.distribution_release }}'
@@ -121,8 +143,13 @@
           sources: '{{ jb_ubuntu_source_definitions.stdout | from_json }}'
           proposed_active: '{{ jb_ubuntu_origins.stdout is search("noble-proposed|resolute-proposed") }}'
           filesystem_space: '{{ jb_ubuntu_space.stdout_lines }}'
+          root_free_bytes: '{{ jb_ubuntu_space.stdout_lines[1].split()[3] | int }}'
           eeprom: '{{ jb_ubuntu_eeprom.stdout_lines | default([]) }}'
           containerd_config_sha256: '{{ jb_ubuntu_config.stat.checksum | default("missing") }}'
+          repository_keyrings: >-
+            {{ dict(jb_ubuntu_keyrings.results | map(attribute='item')
+               | zip(jb_ubuntu_keyrings.results | map(attribute='stat.checksum', default='missing'))) }}
+          dpkg_audit: '{{ jb_ubuntu_audit.stdout_lines }}'
           containerd_v4: "{{ 'version = 4' in jb_ubuntu_runtime.stdout_lines }}"
           systemd_cgroups: "{{ 'SystemdCgroup = true' in jb_ubuntu_runtime.stdout }}"
           runsc_runtime: '{{ jb_ubuntu_runtime.stdout is search("io.containerd.runsc.v1") }}'
@@ -131,3 +158,32 @@
           apt_simulation_rc: '{{ jb_ubuntu_simulation.rc }}'
           apt_simulation_summary: '{{ jb_ubuntu_simulation.stdout_lines | select("search", "^[0-9]+ upgraded|^Inst |^Remv ") | list }}'
           normal_lts_offer: '{{ jb_ubuntu_offer.stdout_lines | default([]) }}'
+
+    - name: Create the private per-host rollout evidence location
+      delegate_to: localhost
+      become: false
+      ansible.builtin.file:
+        path: '{{ jb_ubuntu_report_root }}/{{ inventory_hostname }}'
+        state: directory
+        mode: '0700'
+      changed_when: false
+
+    - name: Persist the complete rollout evidence without requiring console extraction
+      delegate_to: localhost
+      become: false
+      ansible.builtin.copy:
+        dest: '{{ jb_ubuntu_report_root }}/{{ inventory_hostname }}/latest-inspect.json'
+        content: '{{ jb_ubuntu_report | to_nice_json }}'
+        mode: '0600'
+      changed_when: false
+
+    - name: Report the concise host rollout summary and saved evidence path
+      ansible.builtin.debug:
+        msg:
+          report: '{{ jb_ubuntu_report_root }}/{{ inventory_hostname }}/latest-inspect.json'
+          architecture: '{{ jb_ubuntu_report.architecture }}'
+          release: '{{ jb_ubuntu_report.release }}'
+          kernel: '{{ jb_ubuntu_report.kernel }}'
+          root_free_bytes: '{{ jb_ubuntu_report.root_free_bytes }}'
+          proposed_active: '{{ jb_ubuntu_report.proposed_active }}'
+          dpkg_audit: '{{ jb_ubuntu_report.dpkg_audit }}'

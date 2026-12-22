@@ -329,6 +329,18 @@ uv run ansible-playbook -i cluster.yaml playbooks/upgrade-ubuntu-joined-worker.y
   -e jb_pilot_efi_recovery_approval=https://github.com/jhbutler-net/BareMetalK8s/issues/387
 ```
 
+## Fleet rollout planning (#389)
+
+After Joel accepted both joined pilots in #387, he prioritized the remaining fleet rollout. The six outstanding workers are `k8s-worker1`, `k8s-worker2`, `k8s-worker3`, `k8s-worker5`, `k8s-worker6` and `k8s-worker8`. The single `k8s-master-amd` control plane is a separate stage. Refresh the read-only host, AMD64 EFI, workload placement and Ceph evidence across the full inventory before selecting a first worker:
+
+```sh
+uv run ansible-playbook -i cluster.yaml playbooks/inspect-ubuntu-fleet.yaml --limit masters:workers
+```
+
+The audit writes the complete host reports to `~/.local/state/ansible-k8s/ubuntu-fleet/<host>/latest-inspect.json`, AMD64 EFI reports to `~/.local/state/ansible-k8s/ubuntu-efi/<host>/latest-inspect.json`, and the current ordinary-pod owners, per-node ready replica distribution, PVC/emptyDir/hostPath references, PDB blockers, aggregate capacity and Ceph safe-to-stop results to `~/.local/state/ansible-k8s/ubuntu-fleet/latest-placement.json`. A reported blocker or stale/missing host report requires review. The report is a snapshot, so re-run the placement check before selecting the next worker and the exact joined worker inspect/apply immediately before disruption.
+
+Worker1 was the lowest-disruption candidate after both pilots, with only active DaemonSets observed. Worker2 hosted Matomo; worker3 hosts one Ceph monitor and 1Password Connect; worker5 hosts the ESO webhook/cert controller and several singletons; workers6 and 8 host both monitors/OSDs and concentrated workloads. Recheck all placements after each drain. The exact per-worker availability, emptyDir, package/keyring/config and recovery policy must be reviewed before invoking the existing one-worker upgrade. Do not use the control-plane outage as a normal worker stage. Keep Cilium, ESO, KSM, Kubernetes 1.36.8, gVisor and Ceph/CSI recovery gates active throughout.
+
 ## Joined workloads and control plane
 
 Use `cluster.yaml` and limit to one current worker. All host checks above apply and the owner must perform availability prerequisites for every stage. After verified host boot, confirm API readiness and fresh node Lease, Cilium agents and health before uncordon. Verify Ceph quorum, OSD up/in and all PGs active+clean, no new warnings, CSI controller/node readiness, DNS, service connectivity and BGP peers/Gateway traffic. Joel checks the node's gVisor runtime if labelled enabled using an explicitly targeted smoke workload, then an RBD disposable PVC provision/attach/write/read/remount and snapshot recovery on both pilot architectures. Where scheduling is required, owner authorizes uncordon after host and infrastructure gates, then verifies actual workloads, consumer/data recovery and backup. Stop and isolate if any check fails. Re-evaluate availability, including singleton databases, Prometheus temporary data and pod placements before each next worker. Refer to the existing [Kubernetes patch runbook](kubernetes-1.36-patch-alignment.md) for detailed baseline commands and recovery gates, using fresh stage-specific decisions and no temporary patch exceptions.
