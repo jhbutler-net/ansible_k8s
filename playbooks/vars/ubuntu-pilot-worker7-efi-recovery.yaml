@@ -1,0 +1,8 @@
+---
+# #387: owner EFI inspection 2026-12-22T00:20:08Z verified the mounted /dev/sda1,
+# its fstab UUID and Ubuntu BootCurrent GPT PARTUUID. The SSD serial is unchanged.
+# Supply the separate owner approval reference at the recovery invocation.
+jb_pilot_efi_recovery: true
+jb_pilot_efi_stale_device: /dev/disk/by-id/scsi-0ATA_RS512GSSD310_EC120202A002359-part1
+jb_pilot_efi_expected_device: /dev/disk/by-id/ata-RS512GSSD310_EC120202A002359-part1
+jb_pilot_efi_expected_partuuid: abbad7ff-38f0-4412-b982-85c4f0c78705

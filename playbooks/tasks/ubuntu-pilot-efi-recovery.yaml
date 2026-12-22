@@ -28,6 +28,9 @@
         jb_efi_recovery_before.grub_install_devices | map(attribute='path') | list
         in [[jb_pilot_efi_stale_device], [jb_pilot_efi_expected_device]]
       - >-
+        jb_efi_recovery_before.grub_install_devices_disks_changed
+        | difference([jb_pilot_efi_stale_device, jb_pilot_efi_expected_device]) | length == 0
+      - >-
         (jb_efi_recovery_before.grub_install_devices | map(attribute='path') | list == [jb_pilot_efi_expected_device]) or
         not jb_efi_recovery_before.grub_install_devices[0].exists | bool
       - jb_efi_recovery_before.package_locks.rc == 1
@@ -76,13 +79,17 @@
     jb_cleanup_report_phase: pilot-efi-recovery-backup
     jb_cleanup_report_status: running
 
-- name: Replace only the stale GRUB installation-device selection with the verified EFI partition
+- name: Replace the reviewed stale GRUB installation and disk-change selections with the verified EFI partition
   become: true
   ansible.builtin.command:
     argv: [debconf-set-selections]
-    stdin: 'grub-efi-amd64 grub-efi/install_devices multiselect {{ jb_pilot_efi_expected_device }}'
+    stdin: |
+      grub-efi-amd64 grub-efi/install_devices multiselect {{ jb_pilot_efi_expected_device }}
+      grub-efi-amd64 grub-efi/install_devices_disks_changed multiselect {{ jb_pilot_efi_expected_device }}
   changed_when: true
-  when: jb_efi_recovery_before.grub_install_devices | map(attribute='path') | list == [jb_pilot_efi_stale_device]
+  when: >-
+    jb_efi_recovery_before.grub_install_devices | map(attribute='path') | list != [jb_pilot_efi_expected_device] or
+    jb_efi_recovery_before.grub_install_devices_disks_changed != [jb_pilot_efi_expected_device]
 
 - name: Configure only pending signed GRUB and shim packages
   become: true
@@ -118,6 +125,7 @@
       - jb_efi_recovery_after.boot_current_partuuid == jb_pilot_efi_expected_partuuid | lower
       - jb_efi_recovery_after.esp_partition.partuuid | lower == jb_pilot_efi_expected_partuuid | lower
       - jb_efi_recovery_after.grub_install_devices | map(attribute='path') | list == [jb_pilot_efi_expected_device]
+      - jb_efi_recovery_after.grub_install_devices_disks_changed | difference([jb_pilot_efi_expected_device]) | length == 0
       - jb_efi_recovery_after.package_state_query_rc == 0
       - jb_efi_recovery_after.pending_packages | length == 0
       - jb_efi_recovery_after.packages.stdout is search('(?m)^ii\\s+grub-efi-amd64-signed ')

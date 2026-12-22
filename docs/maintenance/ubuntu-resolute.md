@@ -314,7 +314,20 @@ Each host's read-only evidence is saved under `~/.local/state/ansible-k8s/ubuntu
 
 Worker7's original release job returned rc=1 while configuring `grub-efi-amd64-signed` and `shim-signed` because `/var/lib/grub/esp` referred to the missing `/dev/disk/by-id/scsi-0ATA_RS512GSSD310_EC120202A002359-part1`. The actual system reached Resolute userspace while still running the old kernel. The resume guard correctly stopped before reboot. Leave the worker running and cordoned, and run the EFI inspection limited to worker7. Review the exact persistent EFI partition alias and GPT PARTUUID against the mounted ESP and current firmware boot entry, confirm the recovery console, and record the approved repair under #387.
 
-For this specific failed release transaction, pass the reviewed EFI recovery values to the original pilot resume command. `jb_pilot_efi_recovery` must be explicitly enabled, with `jb_pilot_efi_recovery_approval`, `jb_pilot_efi_stale_device`, `jb_pilot_efi_expected_device` and `jb_pilot_efi_expected_partuuid` set to the approved evidence. Supply those values through a reviewed per-worker extra-vars file. The resume requires the same original job and original workload baseline. A different exit code or failure message stops the run. The recovery validates the actual mounted EFI partition and firmware entry before any write, saves root-owned copies of the original GRUB selection, menu and Ubuntu ESP files, changes only the stale installation-device selection, configures only the pending signed GRUB and shim packages, and regenerates the boot menu. It requires a clean package audit, dependency repair simulation, valid EFI selection, Linux 7 boot menu and bootloader files before the standard kernel reboot and remaining workload recovery. Persistent recovery checkpoints retain the original rc=1, repair approval, before/after readback and backup path.
+For this specific failed release transaction, pass the reviewed EFI recovery values to the original pilot resume command. `jb_pilot_efi_recovery` must be explicitly enabled, with `jb_pilot_efi_recovery_approval`, `jb_pilot_efi_stale_device`, `jb_pilot_efi_expected_device` and `jb_pilot_efi_expected_partuuid` set to the approved evidence. Supply those values through a reviewed per-worker extra-vars file. The resume requires the same original job and original workload baseline. A different exit code or failure message stops the run. The recovery validates the actual mounted EFI partition and firmware entry before any write, saves root-owned copies of the original GRUB selection, menu and Ubuntu ESP files, corrects the reviewed stale installation and disk-change selections, configures only the pending signed GRUB and shim packages, and regenerates the boot menu. It requires a clean package audit, dependency repair simulation, valid EFI selection, Linux 7 boot menu and bootloader files before the standard kernel reboot and remaining workload recovery. Persistent recovery checkpoints retain the original rc=1, repair approval, before/after readback and backup path.
+
+The owner inspection on worker7 verified `/dev/sda1` is the mounted FAT EFI System Partition, referenced by fstab UUID `E573-A091` and the current Ubuntu firmware entry with GPT PARTUUID `abbad7ff-38f0-4412-b982-85c4f0c78705`. The SSD's new stable alias is `/dev/disk/by-id/ata-RS512GSSD310_EC120202A002359-part1`. Both GRUB selection fields have been reviewed. Only the signed GRUB and shim packages remain unconfigured; the APT repair simulation proposes no installations or removals. The five holds and installed Linux 7.0.0-48-generic kernel remain intact. After owner review and merge of the exact recovery revision, execute:
+
+```sh
+uv run ansible-playbook -i cluster.yaml playbooks/upgrade-ubuntu-joined-worker.yaml \
+  --limit k8s-worker7 \
+  -e @playbooks/vars/ubuntu-pilot-worker7.yaml \
+  -e @playbooks/vars/ubuntu-pilot-worker7-efi-recovery.yaml \
+  -e jb_pilot_mode=resume -e jb_pilot_prior_run_stopped=true \
+  -e @"$HOME/.local/state/ansible-k8s/ubuntu-cleanup/k8s-worker7/latest-pilot-resume-vars.json" \
+  -e jb_maintenance_approval=https://github.com/jhbutler-net/BareMetalK8s/issues/387 \
+  -e jb_pilot_efi_recovery_approval=https://github.com/jhbutler-net/BareMetalK8s/issues/387
+```
 
 ## Joined workloads and control plane
 

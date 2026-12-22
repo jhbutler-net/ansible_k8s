@@ -38,6 +38,12 @@ def boot_partition(entries):
     return ""
 
 
+def debconf_devices(output, question):
+    value = next((line.split(":", 1)[1].strip() for line in output.splitlines()
+                  if f"{question}:" in line), "")
+    return [device.strip() for device in value.split(",") if device.strip()]
+
+
 def inspect():
     devices = command("lsblk", "--json", "--paths", "--bytes", "--output",
                       "NAME,TYPE,FSTYPE,PARTTYPE,PARTUUID,UUID,PKNAME,MOUNTPOINTS,SIZE")
@@ -72,9 +78,8 @@ def inspect():
         grub_kernel_entries = [line.strip() for line in grub_config.read_text(errors="replace").splitlines()
                                if re.search(r"^\s*(linux|initrd)\s+.*(?:vmlinuz|initrd\.img)-7\.", line)]
     debconf = command("debconf-show", "grub-efi-amd64")
-    install_devices = next((line.split(":", 1)[1].strip() for line in debconf["stdout"].splitlines()
-                            if "grub-efi/install_devices:" in line), "")
-    selected = [value.strip() for value in install_devices.split(",") if value.strip()]
+    selected = debconf_devices(debconf["stdout"], "grub-efi/install_devices")
+    changed_selection = debconf_devices(debconf["stdout"], "grub-efi/install_devices_disks_changed")
     packages = command("dpkg-query", "-W", "-f=${db:Status-Abbrev} ${Package} ${Version}\\n",
                        "grub-efi-amd64", "grub-efi-amd64-signed", "shim-signed", "grub-common", "grub2-common",
                        "linux-image-7.*", "kubeadm", "kubectl", "kubelet", "containerd.io", "runsc")
@@ -95,6 +100,7 @@ def inspect():
         "grub_debconf": debconf,
         "grub_install_devices": [{"path": value, "exists": Path(value).exists(),
                                   "resolved": str(Path(value).resolve())} for value in selected],
+        "grub_install_devices_disks_changed": changed_selection,
         "packages": packages,
         "package_state_query_rc": package_states["rc"],
         "pending_packages": pending,
