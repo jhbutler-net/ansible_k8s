@@ -93,6 +93,44 @@ class PatchGateTests(unittest.TestCase):
                 gate.cluster_health({}, "before", "worker1")
             checks["etcd"].assert_not_called()
 
+    def test_gateway_and_service_probes_use_dns_and_preserve_scope(self):
+        root = Path(__file__).resolve().parents[1]
+        variables = yaml.safe_load((root / "playbooks/vars/k8s-patch.yaml").read_text())
+        scope = yaml.safe_load((root / "playbooks/vars/ubuntu-fleet-rollout.yaml").read_text())
+        config = {
+            "gateway_probes": variables["jb_k8s_gateway_probes"],
+            "service_probes": scope["jb_fleet_common"]["jb_cleanup_service_probes"],
+        }
+        programmed = {"status": {"conditions": [{"type": "Programmed", "status": "True"}]}}
+        route = {"metadata": {"name": "test-route"}, "status": {"parents": [{"conditions": [
+            {"type": "Accepted", "status": "True"},
+            {"type": "ResolvedRefs", "status": "True"},
+        ]}]}}
+
+        with patch.object(gate, "items", side_effect=[[programmed, programmed], [route]]):
+            with patch.object(gate, "run") as run:
+                gate.check_gateways(config, "after", "master", None)
+                gate.check_services(config, "after", "master", None)
+                commands = [call.args[0] for call in run.call_args_list]
+
+        expected_urls = [probe["url"] for probe in config["gateway_probes"]]
+        expected_urls += [command[-1] for command in config["service_probes"]]
+        self.assertEqual([command[-1] for command in commands], expected_urls)
+        self.assertTrue(all("--resolve" not in command for command in commands))
+        self.assertTrue(all("--fail" in command for command in commands))
+        self.assertTrue(all("--resolve" in command for command in config["service_probes"]))
+
+        with patch.object(gate, "items", side_effect=[[programmed, {}], [route]]):
+            with patch.object(gate, "run") as run:
+                with self.assertRaisesRegex(gate.GateError, "Gateway not Programmed"):
+                    gate.check_gateways(config, "after", "master", None)
+                run.assert_not_called()
+
+    def test_unrelated_service_probe_resolution_is_preserved(self):
+        config = {"gateway_probes": [{"resolve": "gateway.example:443:192.0.2.1"}]}
+        command = ["curl", "--resolve", "other.example:443:192.0.2.2", "https://other.example/"]
+        self.assertEqual(gate.gateway_curl_command(config, command), command)
+
     def test_etcd_image_uses_ready_cached_digest(self):
         image = "registry.k8s.io/etcd@sha256:" + "a" * 64
         pods = {"items": [{"status": {"containerStatuses": [

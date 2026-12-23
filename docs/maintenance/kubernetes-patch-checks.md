@@ -47,10 +47,10 @@ canary and final Velero backup/restore can take longer.
 | databases | CNPG instances ready, primary exists, SQL temporary-table read/write transaction | Cluster preflight, before, after, final |
 | pvc | All PVCs Bound | Cluster preflight, before, after, final |
 | external-secrets | ExternalSecrets, SecretStores and ClusterSecretStores ready | Cluster preflight, before, after, final |
-| gateways | Gateway Programmed, HTTPRoute parent Accepted/ResolvedRefs, configured HTTPS probes | Cluster preflight, before, after, final |
+| gateways | Gateway Programmed, HTTPRoute parent Accepted/ResolvedRefs, configured HTTPS probes through normal DNS | Cluster preflight, before, after, final |
 | bgp | Expected number of Cilium BGP peers established with advertised routes | Cluster preflight, before, after, final |
 | metrics | Successful kube-state-metrics Prometheus scrape | Cluster preflight, before, after, final |
-| service-probes | Operator-configured service test commands | Cluster preflight, before, after, final |
+| service-probes | Operator-configured service test commands (Gateway HTTPS via normal DNS) | Cluster preflight, before, after, final |
 | ceph-health | Accepted health warnings, three monitors/quorum, three OSDs up/in, all PGs active+clean, OSD utilization | Cluster preflight, before, drain, after, final |
 | ceph-safe-to-stop | Ceph OSD and monitor ok-to-stop on target worker | Cluster preflight, before, drain |
 | velero | Backup locations available, no active backup/restore, completed backup within RPO, approved restore completed | Cluster preflight, before, after, final and final recovery prerequisite |
@@ -64,3 +64,23 @@ off-host backup transfer still execute in apply mode. Data discovery required
 for an operation (such as reading the current kubeadm configuration and finding
 the deployed etcd image) still executes. A skipped category records reduced
 validation for the run. The normal Eviction API continues enforcing PDBs.
+
+### Post-deployment Gateway load-balancer validation
+
+The automated maintenance gates verify Gateway and HTTPRoute status, BGP peering
+and advertisements, and HTTPS application availability using normal DNS. The
+direct Gateway VIP path is an independent operator validation after deployment.
+Legacy service-probe curl overrides for the configured Gateway VIPs are removed
+when executing the maintenance gates, including on resume of a saved fleet run.
+
+From an operator client on a network with routing to the Gateway VIPs, test both
+Gateways with the correct hostname and TLS verification:
+
+```sh
+curl --fail --show-error --silent --max-time 20 \
+  --resolve on.jhbutler.info:443:192.168.86.1 https://on.jhbutler.info/test
+curl --fail --show-error --silent --max-time 20 \
+  --resolve test.tinydev.build:443:192.168.86.3 https://test.tinydev.build/
+```
+
+Record the results of both checks in the post-deployment acceptance evidence.

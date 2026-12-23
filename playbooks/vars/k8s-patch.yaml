@@ -99,6 +99,7 @@ jb_k8s_ceph_command:
   - --
   - ceph
 jb_k8s_expected_bgp_peers: 5
+# URLs are checked through normal DNS. The resolve values identify VIPs for separate operator tests.
 jb_k8s_gateway_probes:
   - resolve: on.jhbutler.info:443:192.168.86.1
     url: https://on.jhbutler.info/test
