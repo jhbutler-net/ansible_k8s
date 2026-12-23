@@ -12,6 +12,8 @@
     - vars/ubuntu-release-reconcile.yaml
     - vars/ubuntu-fleet-rook-failover.yaml
   vars:
+    # Retain a valid interpreter through the release upgrade, including delegated tasks.
+    ansible_python_interpreter: "{{ ansible_playbook_python if ansible_connection | default('ssh') == 'local' else '/usr/bin/python3' }}"
     # Keep the delegated control-plane connection available across host-only work.
     # Release-job polling overrides these SSH arguments to use fresh connections.
     ansible_ssh_timeout: 30
