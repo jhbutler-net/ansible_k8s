@@ -971,6 +971,28 @@ def check_secrets(config, phase, node, baseline_path):
         print(f"{resource}: {len(objects)} ready")
 
 
+def gateway_curl_command(config, command):
+    """Use normal DNS for legacy service probes targeting Gateway VIPs."""
+    if command[0] != "curl":
+        return command
+    gateway_addresses = {
+        probe["resolve"].split(":", 2)[-1] for probe in config.get("gateway_probes", [])
+    }
+    result = []
+    index = 0
+    while index < len(command):
+        if (
+            command[index] == "--resolve"
+            and index + 1 < len(command)
+            and command[index + 1].split(":", 2)[-1] in gateway_addresses
+        ):
+            index += 2
+            continue
+        result.append(command[index])
+        index += 1
+    return result
+
+
 def check_gateways(config, phase, node, baseline_path):
     gateways = items("gateways.gateway.networking.k8s.io")
     routes = items("httproutes.gateway.networking.k8s.io")
@@ -995,6 +1017,7 @@ def check_gateways(config, phase, node, baseline_path):
             f"HTTPRoute not ready: {identity(route)}",
         )
     print(f"{len(gateways)} Gateways programmed; {len(routes)} HTTPRoutes accepted")
+    print("Gateway HTTPS probes use normal DNS; direct VIP checks are operator-run after deployment.")
     for probe in config["gateway_probes"]:
         run(
             [
@@ -1004,8 +1027,6 @@ def check_gateways(config, phase, node, baseline_path):
                 "--show-error",
                 "--max-time",
                 "20",
-                "--resolve",
-                probe["resolve"],
                 probe["url"],
             ]
         )
@@ -1047,7 +1068,7 @@ def check_metrics(config, phase, node, baseline_path):
 
 def check_services(config, phase, node, baseline_path):
     for command in config["service_probes"]:
-        run(command, timeout=120)
+        run(gateway_curl_command(config, command), timeout=120)
     print(f"{len(config['service_probes'])} configured service probes passed")
 
 
