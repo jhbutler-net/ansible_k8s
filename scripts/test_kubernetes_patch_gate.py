@@ -1,6 +1,7 @@
 """Offline checks of maintenance guards that must never silently permit an unsafe drain."""
 
 import importlib.util
+import hashlib
 import json
 import io
 from contextlib import redirect_stdout
@@ -468,6 +469,50 @@ class PatchGateTests(unittest.TestCase):
             ceph.return_value = json.dumps(dump)
             with self.assertRaisesRegex(gate.GateError, "Rook-managed deployment missing"):
                 gate.rook_topology({}, [d for d in deployments if not d["metadata"]["name"].endswith("exporter-worker7")], policy)
+
+
+    def test_exact_approved_iteration_retirement_preserves_original_baseline_and_other_pvcs(self):
+        def obj(namespace, name):
+            return {"metadata": {"namespace": namespace, "name": name}}
+
+        def pvc(namespace, name, uid, volume):
+            return {"metadata": {"namespace": namespace, "name": name, "uid": uid}, "spec": {"volumeName": volume}}
+
+        original = {"deployments": [obj("iteration-test", "api"), obj("app", "api")],
+                    "clusters": [obj("iteration-test", "db"), obj("app", "db")]}
+        pvcs = [pvc("iteration-test", "db-1", "retired-uid", "retired-volume"), pvc("app", "db-1", "app-uid", "app-volume")]
+        recovered = {"deployments": [obj("app", "api")], "clusters": [obj("app", "db")]}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "baseline.json"
+            gate.inventory_baseline(original, pvcs, path, "preflight")
+            baseline = path.read_bytes()
+            policy = {"node": "master", "baseline_path": str(path), "baseline_sha256": hashlib.sha256(baseline).hexdigest(),
+                      "namespaces": ["iteration-test"], "resources": {"deployments": ["iteration-test/api"], "clusters": ["iteration-test/db"]},
+                      "pvcs": {"iteration-test/db-1": ["retired-uid", "retired-volume"]}, "retirement_approval": "issue-389-comment"}
+            cfg = {"retired_iterations_policy": policy}
+            with patch.object(gate, "items", return_value=[{"metadata": {"name": "app"}}]):
+                gate.inventory_baseline(recovered, [pvcs[1]], path, "after", config=cfg, node="master")
+                self.assertEqual(path.read_bytes(), baseline)
+                with self.assertRaisesRegex(gate.GateError, "app/api"):
+                    gate.inventory_baseline({**recovered, "deployments": []}, [pvcs[1]], path, "after", config=cfg, node="master")
+                with self.assertRaisesRegex(gate.GateError, "PVC binding or UID changed"):
+                    gate.inventory_baseline(recovered, [], path, "after", config=cfg, node="master")
+                with self.assertRaisesRegex(gate.GateError, "PVC binding or UID changed"):
+                    gate.inventory_baseline(recovered, [pvc("app", "db-1", "new-uid", "app-volume")], path, "after", config=cfg, node="master")
+                with self.assertRaisesRegex(gate.GateError, "Retired namespace still contains PVCs"):
+                    gate.inventory_baseline(recovered, pvcs, path, "after", config=cfg, node="master")
+                with self.assertRaisesRegex(gate.GateError, "protected baseline"):
+                    gate.inventory_baseline(recovered, [pvcs[1]], path, "after", config=cfg, node="worker")
+                path.write_bytes(baseline + b" ")
+                with self.assertRaisesRegex(gate.GateError, "protected baseline"):
+                    gate.inventory_baseline(recovered, [pvcs[1]], path, "after", config=cfg, node="master")
+                path.write_bytes(baseline)
+                incomplete = {**policy, "resources": {"deployments": ["iteration-test/api"]}}
+                with self.assertRaisesRegex(gate.GateError, "retired clusters identities"):
+                    gate.inventory_baseline(recovered, [pvcs[1]], path, "after", config={"retired_iterations_policy": incomplete}, node="master")
+            with patch.object(gate, "items", return_value=[{"metadata": {"name": "iteration-test"}}]):
+                with self.assertRaisesRegex(gate.GateError, "namespace still exists or was recreated"):
+                    gate.inventory_baseline(recovered, [pvcs[1]], path, "after", config=cfg, node="master")
 
 
 if __name__ == "__main__":

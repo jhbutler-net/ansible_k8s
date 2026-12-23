@@ -11,6 +11,7 @@
     - vars/ubuntu-release-upgrade.yaml
     - vars/ubuntu-release-reconcile.yaml
     - vars/ubuntu-fleet-rook-failover.yaml
+    - vars/ubuntu-fleet-retired-iterations.yaml
   vars:
     # Retain a valid interpreter through the release upgrade, including delegated tasks.
     ansible_python_interpreter: "{{ ansible_playbook_python if ansible_connection | default('ssh') == 'local' else '/usr/bin/python3' }}"
@@ -94,6 +95,11 @@
                  if jb_fleet_run_id | default('') == jb_fleet_rook_failover_policy.fleet_run_id and
                  jb_maintenance_approval | default('') == jb_fleet_rook_failover_policy.maintenance_approval and
                  inventory_hostname in jb_fleet_rook_failover_policy.nodes else none }}
+            jb_k8s_retired_iterations_policy: >-
+              {{ jb_fleet_retired_iterations_policy
+                 if jb_fleet_run_id | default('') == jb_fleet_retired_iterations_policy.fleet_run_id and
+                 jb_maintenance_approval | default('') == jb_fleet_retired_iterations_policy.maintenance_approval and
+                 inventory_hostname == jb_fleet_retired_iterations_policy.node else none }}
             jb_k8s_verified_restore: '{{ jb_cleanup_verified_restore }}'
             jb_k8s_service_probes: '{{ jb_cleanup_service_probes | default([]) }}'
 

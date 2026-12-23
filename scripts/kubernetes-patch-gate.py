@@ -5,6 +5,7 @@ import argparse
 from contextlib import redirect_stdout
 import io
 import datetime as dt
+import hashlib
 import json
 import os
 from decimal import Decimal
@@ -750,6 +751,32 @@ def approved_rook_substitution(original, current, policy, node, baseline_path):
     return allowed
 
 
+def approved_iteration_retirement(original, current, policy, node, baseline_path, baseline_sha256):
+    """Recognize exact owner-confirmed deletions without changing the protected baseline."""
+    require(node == policy["node"] and str(baseline_path) == policy["baseline_path"] and
+            baseline_sha256 == policy["baseline_sha256"], "Retired iteration approval differs from the original protected baseline")
+    namespaces = set(policy["namespaces"])
+    live_namespaces = {obj["metadata"]["name"] for obj in items("namespaces")}
+    require(namespaces.isdisjoint(live_namespaces), "An approved retired iteration namespace still exists or was recreated")
+    require(set(policy["resources"]) <= set(original), "Reviewed retired resource groups differ from the baseline")
+    allowed = {}
+    for group in current:
+        if group in {"pvcs", "rook_topology"}:
+            continue
+        reviewed = set(policy["resources"].get(group, []))
+        original_retired = {name for name in original[group] if name.split("/", 1)[0] in namespaces}
+        require(original_retired == reviewed, f"Original retired {group} identities differ from the reviewed list")
+        require(not any(name.split("/", 1)[0] in namespaces for name in current[group]),
+                f"Retired namespace still contains {group}")
+        allowed[group] = reviewed
+    original_pvcs = {name: binding for name, binding in original["pvcs"].items() if name.split("/", 1)[0] in namespaces}
+    require(original_pvcs == policy["pvcs"], "Original retired PVC identities or bindings differ from the reviewed list")
+    require(not any(name.split("/", 1)[0] in namespaces for name in current["pvcs"]), "Retired namespace still contains PVCs")
+    print(f"Approved retired iteration namespaces {sorted(namespaces)}; {sum(map(len, allowed.values()))} original resource identities and "
+          f"{len(original_pvcs)} exact PVC bindings absent; {policy['retirement_approval']}")
+    return allowed, set(original_pvcs)
+
+
 def inventory_baseline(groups, pvcs, baseline_path, phase, config=None, node=None):
     """Keep object identities and PVC bindings from the initial approved preflight."""
     if not baseline_path:
@@ -771,14 +798,20 @@ def inventory_baseline(groups, pvcs, baseline_path, phase, config=None, node=Non
         with baseline_path.open("x") as stream:
             json.dump(current, stream)
     else:
-        original = json.loads(baseline_path.read_text())
+        baseline_bytes = baseline_path.read_bytes()
+        original = json.loads(baseline_bytes)
+        retirement = (config or {}).get("retired_iterations_policy")
+        retired, retired_pvcs = approved_iteration_retirement(original, current, retirement, node, baseline_path,
+                                                              hashlib.sha256(baseline_bytes).hexdigest()) if retirement else ({}, set())
         allowed = approved_rook_substitution(original, current["rook_topology"], policy, node, baseline_path) if policy else set()
         for name in groups:
-            missing = set(original[name]) - set(current[name])
+            missing = set(original[name]) - set(current[name]) - retired.get(name, set())
             if name == "deployments":
                 missing -= allowed
             require(not missing, f"Previously healthy {name} missing: {sorted(missing)}")
         for name, binding in original["pvcs"].items():
+            if name in retired_pvcs:
+                continue
             require(
                 current["pvcs"].get(name) == binding,
                 f"PVC binding or UID changed: {name}",
