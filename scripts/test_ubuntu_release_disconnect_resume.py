@@ -116,5 +116,29 @@ class Connection(local.Connection):
             self.assertEqual(detached.returncode, 0, detached.stdout + detached.stderr)
 
 
+    def test_release_plays_pin_stable_remote_python_and_preserve_local_delegation(self):
+        plays = ["upgrade-ubuntu-joined-worker.yaml", "upgrade-ubuntu-release.yaml", "reconcile-ubuntu-release.yaml"]
+        values = [yaml.safe_load((ROOT / "playbooks" / name).read_text())[0]["vars"]["ansible_python_interpreter"]
+                  for name in plays]
+        self.assertEqual(len(set(values)), 1)
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            play = [{"name": "Validate the release interpreter across remote and delegated tasks", "hosts": "ubuntu-test",
+                     "gather_facts": False, "vars": {"ansible_python_interpreter": values[0],
+                         "ansible_remote_tmp": str(tmp / "remote-tmp")}, "tasks": [
+                         {"name": "Require the stable remote interpreter", "ansible.builtin.assert":
+                          {"that": "ansible_python_interpreter == '/usr/bin/python3'"}},
+                         {"name": "Gather local delegated Python information", "delegate_to": "localhost",
+                          "ansible.builtin.setup": {"gather_subset": ["min"]}, "register": "jb_test_local_facts"},
+                         {"name": "Require the uv controller interpreter for delegated modules", "ansible.builtin.assert":
+                          {"that": "jb_test_local_facts.ansible_facts.ansible_python.executable == ansible_playbook_python"}}]}]
+            file = tmp / "python-path.yaml"
+            file.write_text(yaml.safe_dump(play))
+            env = {**os.environ, "ANSIBLE_LOCAL_TEMP": str(tmp / "local-tmp")}
+            result = subprocess.run(["uv", "run", "ansible-playbook", "-i", "ubuntu-test,", str(file)],
+                                    cwd=ROOT, env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
