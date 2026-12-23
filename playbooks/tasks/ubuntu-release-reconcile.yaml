@@ -308,6 +308,13 @@
             name: containerd.io
             selection: hold
 
+    - name: Reestablish the runtime restart after an interrupted joined upgrade
+      ansible.builtin.debug:
+        msg: Reapply the reviewed containerd restart while the resumed node is still drained.
+      changed_when: true
+      notify: Restart reconciled containerd
+      when: jb_pilot_mode | default('') == 'resume'
+
     - name: Apply containerd restart before runtime verification
       ansible.builtin.meta: flush_handlers
 
