@@ -357,5 +357,80 @@ class PatchGateTests(unittest.TestCase):
                 )
 
 
+    def test_verified_rook_failover_preserves_original_non_rook_workloads_and_pvcs(self):
+        def deployment(name, ns="rook-ceph"):
+            return {"metadata": {"name": name, "namespace": ns}}
+        pvc = {"metadata": {"namespace": "app", "name": "data", "uid": "original"}, "spec": {"volumeName": "pv-original"}}
+        osds = {"0": {"uuid": "disk0", "node": "worker6"}, "1": {"uuid": "disk1", "node": "worker7"}}
+        old = {"fsid": "fsid", "cluster_uid": "cluster", "osds": osds,
+               "monitors": {"j": "worker6", "k": "worker8", "l": "worker3"}, "daemon_nodes": ["worker3", "worker6", "worker7", "worker8"]}
+        new = {**old, "monitors": {"j": "worker6", "k": "worker8", "m": "worker7"}, "daemon_nodes": ["worker6", "worker7", "worker8"]}
+        original = [deployment("rook-ceph-mon-" + mon) for mon in old["monitors"]] + [deployment("rook-ceph-osd-" + osd) for osd in osds] + [
+            deployment("rook-ceph-crashcollector-worker3"), deployment("rook-ceph-exporter-worker3"), deployment("db", "app")]
+        recovered = [d for d in original if d["metadata"]["name"] not in {"rook-ceph-mon-l", "rook-ceph-crashcollector-worker3", "rook-ceph-exporter-worker3"}] + [deployment("rook-ceph-mon-m")]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "baseline.json"
+            policy = {"nodes": ["worker3", "worker6"], "fsid": "fsid", "cluster_uid": "cluster", "osds": osds,
+                      "failover_approval": "issue-389-comment", "legacy": {"node": "worker3", "baseline_path": str(path),
+                          "monitors": old["monitors"], "replacement": {"m": "worker7"}}}
+            config = {"rook_failover_policy": policy}
+            with patch.object(gate, "rook_topology", return_value=old):
+                gate.inventory_baseline({"deployments": original}, [pvc], path, "preflight", config=config)
+            baseline = json.loads(path.read_text())
+            self.assertEqual(baseline["rook_topology"], old)
+            with patch.object(gate, "rook_topology", return_value=new):
+                gate.inventory_baseline({"deployments": recovered}, [pvc], path, "after", config=config, node="worker3")
+                with self.assertRaisesRegex(gate.GateError, "app/db"):
+                    gate.inventory_baseline({"deployments": [d for d in recovered if gate.identity(d) != "app/db"]}, [pvc], path, "after", config=config, node="worker3")
+                with self.assertRaisesRegex(gate.GateError, "PVC binding or UID changed"):
+                    gate.inventory_baseline({"deployments": recovered}, [{**pvc, "spec": {"volumeName": "different"}}], path, "after", config=config, node="worker3")
+                with self.assertRaisesRegex(gate.GateError, "one-for-one"):
+                    gate.inventory_baseline({"deployments": recovered}, [pvc], path, "after", config=config, node="worker6")
+                with self.assertRaisesRegex(gate.GateError, "missing"):
+                    gate.inventory_baseline({"deployments": recovered}, [pvc], path, "after")
+            with patch.object(gate, "rook_topology", return_value={**new, "osds": {"0": {"uuid": "changed", "node": "worker6"}}}):
+                with self.assertRaisesRegex(gate.GateError, "Original Ceph osds changed"):
+                    gate.inventory_baseline({"deployments": recovered}, [pvc], path, "after", config=config, node="worker3")
+            with patch.object(gate, "rook_topology", return_value={**new, "daemon_nodes": old["daemon_nodes"]}):
+                with self.assertRaisesRegex(gate.GateError, "crashcollector-worker3"):
+                    gate.inventory_baseline({"deployments": recovered}, [pvc], path, "after", config=config, node="worker3")
+            # The existing worker3 baseline predates topology capture. Its exact old and new pair is explicitly reviewed.
+            baseline.pop("rook_topology")
+            path.write_text(json.dumps(baseline))
+            with patch.object(gate, "rook_topology", return_value=new):
+                gate.inventory_baseline({"deployments": recovered}, [pvc], path, "after", config=config, node="worker3")
+            with patch.object(gate, "rook_topology", return_value={**new, "monitors": {"j": "worker6", "k": "worker8", "n": "worker7"}}):
+                with self.assertRaisesRegex(gate.GateError, "Legacy monitor replacement"):
+                    gate.inventory_baseline({"deployments": recovered}, [pvc], path, "after", config=config, node="worker3")
+
+    def test_rook_topology_requires_owned_ready_quorum_and_original_osd_uuid(self):
+        def deployment(name, node):
+            return {"metadata": {"namespace": "rook-ceph", "name": name, "ownerReferences": [
+                {"controller": True, "kind": "CephCluster", "name": "rook-ceph", "uid": "cluster"}]},
+                "spec": {"replicas": 1, "template": {"spec": {"nodeSelector": {"kubernetes.io/hostname": node}}}},
+                "status": {"readyReplicas": 1}}
+        monitors = {"j": "worker6", "k": "worker8", "m": "worker7"}
+        osds = {"0": {"uuid": "disk0", "node": "worker6"}, "1": {"uuid": "disk1", "node": "worker7"}, "2": {"uuid": "disk2", "node": "worker8"}}
+        deployments = [deployment("rook-ceph-mon-" + mon, node) for mon, node in monitors.items()] + [
+            deployment("rook-ceph-osd-" + osd, data["node"]) for osd, data in osds.items()] + [
+            deployment(f"rook-ceph-{collector}-{node}", node) for node in monitors.values() for collector in ("crashcollector", "exporter")]
+        cluster = {"metadata": {"uid": "cluster", "name": "rook-ceph"}, "status": {"phase": "Ready", "ceph": {"fsid": "fsid"}}}
+        pods = [{"metadata": {"labels": {"app": "rook-ceph-mon"}}, "status": {"phase": "Running"}, "spec": {"nodeName": node}} for node in monitors.values()]
+        endpoints = {"data": {"mapping": json.dumps({"node": {mon: {"Name": node} for mon, node in monitors.items()}}),
+                              "data": "j=ip1,k=ip2,m=ip3", "outOfQuorum": ""}}
+        dump = {"osds": [{"osd": int(osd), "uuid": data["uuid"]} for osd, data in osds.items()]}
+        policy = {"fsid": "fsid", "cluster_uid": "cluster", "osds": osds}
+        with patch.object(gate, "storage", return_value={"fsid": "fsid", "quorum_names": list(monitors)}), \
+             patch.object(gate, "items", side_effect=lambda resource, namespace: [cluster] if resource.startswith("cephclusters") else pods), \
+             patch.object(gate, "kube", return_value=json.dumps(endpoints)), patch.object(gate, "ceph", return_value=json.dumps(dump)) as ceph:
+            self.assertEqual(gate.rook_topology({}, deployments, policy)["monitors"], monitors)
+            ceph.return_value = json.dumps({"osds": [{**osd, "uuid": "wrong"} for osd in dump["osds"]]})
+            with self.assertRaisesRegex(gate.GateError, "OSD disk UUID"):
+                gate.rook_topology({}, deployments, policy)
+            ceph.return_value = json.dumps(dump)
+            with self.assertRaisesRegex(gate.GateError, "Rook-managed deployment missing"):
+                gate.rook_topology({}, [d for d in deployments if not d["metadata"]["name"].endswith("exporter-worker7")], policy)
+
+
 if __name__ == "__main__":
     unittest.main()

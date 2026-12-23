@@ -10,6 +10,7 @@
     - vars/ubuntu-worker-preparation.yaml
     - vars/ubuntu-release-upgrade.yaml
     - vars/ubuntu-release-reconcile.yaml
+    - vars/ubuntu-fleet-rook-failover.yaml
   vars:
     # Keep the delegated control-plane connection available across host-only work.
     # Release-job polling overrides these SSH arguments to use fresh connections.
@@ -86,6 +87,11 @@
             jb_k8s_accepted_emptydir_by_owner: '{{ jb_cleanup_accepted_emptydir_by_owner | default(none) }}'
             jb_k8s_accepted_hostpath_by_owner: '{{ jb_cleanup_accepted_hostpath_by_owner | default(none) }}'
             jb_k8s_accepted_ceph_warnings: '{{ jb_cleanup_accepted_ceph_warnings }}'
+            jb_k8s_rook_failover_policy: >-
+              {{ jb_fleet_rook_failover_policy
+                 if jb_fleet_run_id | default('') == jb_fleet_rook_failover_policy.fleet_run_id and
+                 jb_maintenance_approval | default('') == jb_fleet_rook_failover_policy.maintenance_approval and
+                 inventory_hostname in jb_fleet_rook_failover_policy.nodes else none }}
             jb_k8s_verified_restore: '{{ jb_cleanup_verified_restore }}'
             jb_k8s_service_probes: '{{ jb_cleanup_service_probes | default([]) }}'
 
