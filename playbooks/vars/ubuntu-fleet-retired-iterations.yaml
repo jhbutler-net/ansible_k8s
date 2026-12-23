@@ -1,0 +1,36 @@
+---
+# Owner confirmed intentional retirement of both iteration environments on 23 December.
+# https://github.com/jhbutler-net/BareMetalK8s/issues/389#issuecomment-7992512584
+jb_fleet_retired_iterations_policy:
+  fleet_run_id: f26524d2940b4ab3bdfeb2207fe00ad3
+  maintenance_approval: https://github.com/jhbutler-net/BareMetalK8s/issues/389
+  retirement_approval: https://github.com/jhbutler-net/BareMetalK8s/issues/389#issuecomment-7992512584
+  node: k8s-master-amd
+  baseline_path: /var/tmp/ubuntu-pilot-baseline-_8v9k_tx/baseline.json
+  baseline_sha256: 660711c99a2d2c896c4ba45b4a9711697995ebe1bbb543ca9c56bab9ae25639d
+  namespaces:
+    - iteration-6860eca2-96e6-498a-8e05-73a8ed99c1db
+    - iteration-a53fb98c-abec-4ef3-bced-198e5942fc50
+  resources:
+    deployments:
+      - iteration-6860eca2-96e6-498a-8e05-73a8ed99c1db/studio-booking-api
+      - iteration-6860eca2-96e6-498a-8e05-73a8ed99c1db/studio-booking-ui
+      - iteration-6860eca2-96e6-498a-8e05-73a8ed99c1db/studio-iteration-issuer
+      - iteration-a53fb98c-abec-4ef3-bced-198e5942fc50/studio-booking-api
+      - iteration-a53fb98c-abec-4ef3-bced-198e5942fc50/studio-booking-ui
+      - iteration-a53fb98c-abec-4ef3-bced-198e5942fc50/studio-iteration-issuer
+    clusters:
+      - iteration-6860eca2-96e6-498a-8e05-73a8ed99c1db/studio-iteration-db
+      - iteration-a53fb98c-abec-4ef3-bced-198e5942fc50/studio-iteration-db
+    externalsecrets.external-secrets.io:
+      - iteration-6860eca2-96e6-498a-8e05-73a8ed99c1db/studio-iteration-app-db
+      - iteration-6860eca2-96e6-498a-8e05-73a8ed99c1db/studio-iteration-client
+      - iteration-6860eca2-96e6-498a-8e05-73a8ed99c1db/studio-iteration-ghcr-pull
+      - iteration-6860eca2-96e6-498a-8e05-73a8ed99c1db/studio-iteration-migrator-db
+      - iteration-a53fb98c-abec-4ef3-bced-198e5942fc50/studio-iteration-app-db
+      - iteration-a53fb98c-abec-4ef3-bced-198e5942fc50/studio-iteration-client
+      - iteration-a53fb98c-abec-4ef3-bced-198e5942fc50/studio-iteration-ghcr-pull
+      - iteration-a53fb98c-abec-4ef3-bced-198e5942fc50/studio-iteration-migrator-db
+  pvcs:
+    iteration-6860eca2-96e6-498a-8e05-73a8ed99c1db/studio-iteration-db-1: [bb07b564-c62a-4f7a-b267-6a6ab175e269, pvc-bb07b564-c62a-4f7a-b267-6a6ab175e269]
+    iteration-a53fb98c-abec-4ef3-bced-198e5942fc50/studio-iteration-db-1: [d52d7bac-bb83-4453-9311-47d6c4ba9d5b, pvc-d52d7bac-bb83-4453-9311-47d6c4ba9d5b]
