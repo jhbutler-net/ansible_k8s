@@ -1,0 +1,19 @@
+---
+# Owner accepted verified Rook-managed mon failover for this serial rollout on 23 December.
+# https://github.com/jhbutler-net/BareMetalK8s/issues/389#issuecomment-7976074959
+jb_fleet_rook_failover_policy:
+  fleet_run_id: f26524d2940b4ab3bdfeb2207fe00ad3
+  maintenance_approval: https://github.com/jhbutler-net/BareMetalK8s/issues/389
+  failover_approval: https://github.com/jhbutler-net/BareMetalK8s/issues/389#issuecomment-7976074959
+  nodes: [k8s-worker3, k8s-worker5, k8s-worker6, k8s-worker8, k8s-master-amd]
+  fsid: 148ffddf-50fd-457c-84d8-a68073839d49
+  cluster_uid: b46b5237-20a1-4bf8-bf58-b4b1a8f73af7
+  osds:
+    '0': {uuid: dbca7fc6-ef15-42e3-8ce7-3daca1d06fe8, node: k8s-worker6}
+    '1': {uuid: 8e7052c6-36ae-4de9-9b74-890fa860bbb4, node: k8s-worker7}
+    '2': {uuid: 15174e64-d5a8-46a2-805d-aa7002c03dfc, node: k8s-worker8}
+  legacy:
+    baseline_path: /var/tmp/ubuntu-pilot-baseline-0ox0mt23/baseline.json
+    node: k8s-worker3
+    monitors: {j: k8s-worker6, k: k8s-worker8, l: k8s-worker3}
+    replacement: {m: k8s-worker7}

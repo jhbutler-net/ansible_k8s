@@ -516,6 +516,7 @@ def storage(config, node=None):
           f"OSDs up/in={osds['num_up_osds']}/{osds['num_in_osds']}; PGs active+clean={pgmap['num_pgs']}")
     if node:
         safe_to_stop(config, node)
+    return status
 
 
 def safe_to_stop(config, node):
@@ -661,7 +662,95 @@ def check_singletons(config, clusters):
     )
 
 
-def inventory_baseline(groups, pvcs, baseline_path, phase):
+def rook_owned_ready(deployment, cluster_uid, node):
+    require(deployment, "Expected Rook-managed deployment missing")
+    owner = controller(deployment) or {}
+    require(owner.get("kind") == "CephCluster" and owner.get("name") == "rook-ceph"
+            and owner.get("uid") == cluster_uid, f"Unexpected Rook deployment ownership: {identity(deployment)}")
+    require(deployment["spec"]["template"]["spec"].get("nodeSelector", {}).get("kubernetes.io/hostname") == node,
+            f"Unexpected Rook deployment node: {identity(deployment)}")
+    require(deployment["spec"].get("replicas", 1) == deployment.get("status", {}).get("readyReplicas", 0) == 1,
+            f"Rook deployment not Ready: {identity(deployment)}")
+
+
+def rook_topology(config, deployments, policy):
+    """Validate live Ceph identity, quorum, disk identity and daemon coverage."""
+    status = storage(config)
+    clusters = items("cephclusters.ceph.rook.io", "rook-ceph")
+    require(len(clusters) == 1, "Expected one Rook CephCluster")
+    cluster = clusters[0]
+    uid = cluster["metadata"]["uid"]
+    require(uid == policy["cluster_uid"] and cluster["metadata"]["name"] == "rook-ceph"
+            and status["fsid"] == policy["fsid"] == cluster["status"]["ceph"]["fsid"],
+            "Ceph cluster identity differs from the reviewed cluster")
+    require(cluster["status"]["phase"] == "Ready", "Rook CephCluster is not Ready")
+    endpoints = json.loads(kube("get", "configmap", "rook-ceph-mon-endpoints", "-n", "rook-ceph", "-o", "json"))["data"]
+    mapping = json.loads(endpoints["mapping"])["node"]
+    monitors = {name: value["Name"] for name, value in mapping.items()}
+    endpoint_names = {entry.split("=", 1)[0] for entry in endpoints["data"].split(",") if entry}
+    require(len(monitors) == 3 and len(set(monitors.values())) == 3 and
+            set(monitors) == set(status["quorum_names"]) == endpoint_names and not endpoints.get("outOfQuorum"),
+            "Rook monitor endpoints, placement and live quorum differ")
+    by_name = {identity(obj): obj for obj in deployments}
+    for mon, node in monitors.items():
+        rook_owned_ready(by_name.get(f"rook-ceph/rook-ceph-mon-{mon}"), uid, node)
+    osd_dump = json.loads(ceph(config, "osd", "dump", "-f", "json"))
+    osds = {}
+    for osd in osd_dump["osds"]:
+        osd_id = str(osd["osd"])
+        deployment = by_name.get(f"rook-ceph/rook-ceph-osd-{osd_id}")
+        require(deployment, f"Original OSD deployment missing for {osd_id}")
+        node = deployment["spec"]["template"]["spec"].get("nodeSelector", {}).get("kubernetes.io/hostname")
+        rook_owned_ready(deployment, uid, node)
+        osds[osd_id] = {"uuid": osd["uuid"], "node": node}
+    require(osds == policy["osds"], "Ceph OSD disk UUID or placement changed")
+    daemon_apps = {"rook-ceph-mon", "rook-ceph-osd", "rook-ceph-mgr", "rook-ceph-rgw", "rook-ceph-mds", "rook-ceph-nfs"}
+    daemon_nodes = {pod["spec"]["nodeName"] for pod in items("pods", "rook-ceph")
+                    if pod["metadata"].get("labels", {}).get("app") in daemon_apps
+                    and pod["status"]["phase"] == "Running" and pod["spec"].get("nodeName")}
+    require((set(monitors.values()) | {value["node"] for value in osds.values()}) <= daemon_nodes,
+            "Ceph monitor or OSD daemon placement is incomplete")
+    for node in daemon_nodes:
+        for collector in ("crashcollector", "exporter"):
+            rook_owned_ready(by_name.get(f"rook-ceph/rook-ceph-{collector}-{node}"), uid, node)
+    print(f"Ceph identity verified: FSID {status['fsid']}, monitors {monitors}, OSDs {sorted(osds)}, collectors on {sorted(daemon_nodes)}")
+    return {"fsid": status["fsid"], "cluster_uid": uid, "monitors": monitors, "osds": osds, "daemon_nodes": sorted(daemon_nodes)}
+
+
+def approved_rook_substitution(original, current, policy, node, baseline_path):
+    """Allow only a one-for-one Rook failover of the selected node's monitor."""
+    require(node in policy["nodes"], "Rook failover approval does not cover this node")
+    before = original.get("rook_topology")
+    legacy = policy["legacy"]
+    if before is None:
+        require(node == legacy["node"] and str(baseline_path) == legacy["baseline_path"],
+                "The original Ceph topology was not captured and no exact legacy recovery is approved")
+        before = {"fsid": policy["fsid"], "cluster_uid": policy["cluster_uid"], "osds": policy["osds"], "monitors": legacy["monitors"]}
+        require(all(f"rook-ceph/rook-ceph-mon-{mon}" in original["deployments"] for mon in before["monitors"]),
+                "Legacy baseline does not contain all reviewed original monitor deployments")
+        require(all(f"rook-ceph/rook-ceph-osd-{osd}" in original["deployments"] for osd in before["osds"]),
+                "Legacy baseline does not contain all reviewed original OSD deployments")
+    for key in ("fsid", "cluster_uid", "osds"):
+        require(before[key] == current[key], f"Original Ceph {key} changed")
+    old_mons, new_mons = before["monitors"], current["monitors"]
+    if old_mons == new_mons:
+        return set()
+    retired = set(old_mons) - set(new_mons)
+    added = set(new_mons) - set(old_mons)
+    require(len(retired) == len(added) == 1 and all(old_mons[mon] == node for mon in retired)
+            and all(old_mons[mon] == new_mons[mon] for mon in set(old_mons) & set(new_mons)),
+            "Monitor change is not a one-for-one Rook failover of the selected drained node")
+    if original.get("rook_topology") is None:
+        require({mon: new_mons[mon] for mon in added} == legacy["replacement"],
+                "Legacy monitor replacement differs from the reviewed pair")
+    allowed = {f"rook-ceph/rook-ceph-mon-{mon}" for mon in retired}
+    if node not in current["daemon_nodes"]:
+        allowed.update(f"rook-ceph/rook-ceph-{collector}-{node}" for collector in ("crashcollector", "exporter"))
+    print(f"Approved Rook failover {sorted(retired)} -> {sorted(added)}; retired deployment identities: {sorted(allowed)}; {policy['failover_approval']}")
+    return allowed
+
+
+def inventory_baseline(groups, pvcs, baseline_path, phase, config=None, node=None):
     """Keep object identities and PVC bindings from the initial approved preflight."""
     if not baseline_path:
         return
@@ -674,17 +763,21 @@ def inventory_baseline(groups, pvcs, baseline_path, phase):
         identity(obj): [obj["metadata"]["uid"], obj["spec"].get("volumeName")]
         for obj in pvcs
     }
+    policy = (config or {}).get("rook_failover_policy")
+    if policy:
+        current["rook_topology"] = rook_topology(config, groups["deployments"], policy)
     if phase == "preflight":
         os.umask(0o077)
         with baseline_path.open("x") as stream:
             json.dump(current, stream)
     else:
         original = json.loads(baseline_path.read_text())
+        allowed = approved_rook_substitution(original, current["rook_topology"], policy, node, baseline_path) if policy else set()
         for name in groups:
-            require(
-                set(original[name]) <= set(current[name]),
-                f"Previously healthy {name} missing: {sorted(set(original[name]) - set(current[name]))}",
-            )
+            missing = set(original[name]) - set(current[name])
+            if name == "deployments":
+                missing -= allowed
+            require(not missing, f"Previously healthy {name} missing: {sorted(missing)}")
         for name, binding in original["pvcs"].items():
             require(
                 current["pvcs"].get(name) == binding,
@@ -728,7 +821,7 @@ def capture_baseline(config, baseline_path):
             all(obj.get("status", {}).get("phase") == "Bound" for obj in pvcs),
             "Unbound PVC",
         )
-    inventory_baseline(baseline_groups(), pvcs, baseline_path, "preflight")
+    inventory_baseline(baseline_groups(), pvcs, baseline_path, "preflight", config=config)
     print("Captured current workload and PVC identities after completed preflight.")
 
 
@@ -976,7 +1069,7 @@ def check_baseline(config, phase, node, baseline_path):
     if not baseline_path:
         print("Validation-only preflight: no baseline requested")
         return
-    inventory_baseline(baseline_groups(), items("persistentvolumeclaims"), baseline_path, phase)
+    inventory_baseline(baseline_groups(), items("persistentvolumeclaims"), baseline_path, phase, config=config, node=node)
     print(f"Workload and PVC identities {'captured' if phase == 'preflight' else 'verified'}: {baseline_path or 'validation-only (no baseline)'}")
 
 
