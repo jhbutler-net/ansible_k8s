@@ -4,4 +4,6 @@ This set of playbooks is built out to pre-configure my worker and master nodes f
 
 I'm sure there's plenty of improvements that could be made here but for now this provides me with a basic level of automation and control over the nodes.
 
-You can find more details on what I'm working on over at [my blog](https://techhub.jhbutler.net/). 
+You can find more details on what I'm working on over at [my blog](https://techhub.jhbutler.net/).
+
+See the [repository guidance](AGENTS.md) for contribution, verification and node-provisioning authority. This public repository is outside private runner eligibility.
