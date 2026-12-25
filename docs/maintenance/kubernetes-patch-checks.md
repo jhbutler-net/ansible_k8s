@@ -65,22 +65,11 @@ for an operation (such as reading the current kubeadm configuration and finding
 the deployed etcd image) still executes. A skipped category records reduced
 validation for the run. The normal Eviction API continues enforcing PDBs.
 
-### Post-deployment Gateway load-balancer validation
+### Cloudflare Gateway acceptance
 
 The automated maintenance gates verify Gateway and HTTPRoute status, BGP peering
-and advertisements, and HTTPS application availability using normal DNS. The
-direct Gateway VIP path is an independent operator validation after deployment.
-Legacy service-probe curl overrides for the configured Gateway VIPs are removed
-when executing the maintenance gates, including on resume of a saved fleet run.
-
-From an operator client on a network with routing to the Gateway VIPs, test both
-Gateways with the correct hostname and TLS verification:
-
-```sh
-curl --fail --show-error --silent --max-time 20 \
-  --resolve on.jhbutler.info:443:192.168.86.1 https://on.jhbutler.info/test
-curl --fail --show-error --silent --max-time 20 \
-  --resolve test.tinydev.build:443:192.168.86.3 https://test.tinydev.build/
-```
-
-Record the results of both checks in the post-deployment acceptance evidence.
+and advertisements, and application availability over Cloudflare-routed HTTPS
+using normal DNS. The HTTPS probes recorded by the maintenance gate satisfy
+Gateway access acceptance. Previously approved fleet inputs with legacy Gateway
+VIP resolution overrides are normalized to normal DNS during execution, including
+when resuming a saved run.

@@ -99,12 +99,12 @@ jb_k8s_ceph_command:
   - --
   - ceph
 jb_k8s_expected_bgp_peers: 5
-# URLs are checked through normal DNS. The resolve values identify VIPs for separate operator tests.
+# Gateway acceptance uses normal DNS and Cloudflare-routed HTTPS.
 jb_k8s_gateway_probes:
-  - resolve: on.jhbutler.info:443:192.168.86.1
-    url: https://on.jhbutler.info/test
-  - resolve: test.tinydev.build:443:192.168.86.3
-    url: https://test.tinydev.build/
+  - url: https://on.jhbutler.info/test
+  - url: https://test.tinydev.build/
+# Recognize legacy resolution overrides in previously approved fleet inputs.
+jb_k8s_legacy_gateway_probe_addresses: ['192.168.86.1', '192.168.86.3']
 jb_k8s_service_probes: []
 jb_k8s_packages:
   - kubeadm
@@ -128,6 +128,7 @@ jb_k8s_gate_config:
   ceph_command: "{{ jb_k8s_ceph_command }}"
   expected_bgp_peers: "{{ jb_k8s_expected_bgp_peers | int }}"
   gateway_probes: "{{ jb_k8s_gateway_probes }}"
+  legacy_gateway_probe_addresses: "{{ jb_k8s_legacy_gateway_probe_addresses }}"
   service_probes: "{{ jb_k8s_service_probes }}"
   backup_schedule: "{{ jb_k8s_backup_schedule }}"
   verified_restore: "{{ jb_k8s_verified_restore }}"

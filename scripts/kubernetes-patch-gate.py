@@ -1008,9 +1008,10 @@ def gateway_curl_command(config, command):
     """Use normal DNS for legacy service probes targeting Gateway VIPs."""
     if command[0] != "curl":
         return command
-    gateway_addresses = {
-        probe["resolve"].split(":", 2)[-1] for probe in config.get("gateway_probes", [])
-    }
+    gateway_addresses = set(config.get("legacy_gateway_probe_addresses", []))
+    gateway_addresses.update(
+        probe["resolve"].split(":", 2)[-1] for probe in config.get("gateway_probes", []) if "resolve" in probe
+    )
     result = []
     index = 0
     while index < len(command):
@@ -1050,7 +1051,7 @@ def check_gateways(config, phase, node, baseline_path):
             f"HTTPRoute not ready: {identity(route)}",
         )
     print(f"{len(gateways)} Gateways programmed; {len(routes)} HTTPRoutes accepted")
-    print("Gateway HTTPS probes use normal DNS; direct VIP checks are operator-run after deployment.")
+    print("Gateway HTTPS probes use normal DNS for Cloudflare-routed access.")
     for probe in config["gateway_probes"]:
         run(
             [
