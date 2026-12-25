@@ -100,6 +100,7 @@ class PatchGateTests(unittest.TestCase):
         scope = yaml.safe_load((root / "playbooks/vars/ubuntu-fleet-rollout.yaml").read_text())
         config = {
             "gateway_probes": variables["jb_k8s_gateway_probes"],
+            "legacy_gateway_probe_addresses": variables["jb_k8s_legacy_gateway_probe_addresses"],
             "service_probes": scope["jb_fleet_common"]["jb_cleanup_service_probes"],
         }
         programmed = {"status": {"conditions": [{"type": "Programmed", "status": "True"}]}}
@@ -114,6 +115,7 @@ class PatchGateTests(unittest.TestCase):
                 gate.check_services(config, "after", "master", None)
                 commands = [call.args[0] for call in run.call_args_list]
 
+        self.assertTrue(all(set(probe) == {"url"} for probe in config["gateway_probes"]))
         expected_urls = [probe["url"] for probe in config["gateway_probes"]]
         expected_urls += [command[-1] for command in config["service_probes"]]
         self.assertEqual([command[-1] for command in commands], expected_urls)
@@ -131,6 +133,8 @@ class PatchGateTests(unittest.TestCase):
         config = {"gateway_probes": [{"resolve": "gateway.example:443:192.0.2.1"}]}
         command = ["curl", "--resolve", "other.example:443:192.0.2.2", "https://other.example/"]
         self.assertEqual(gate.gateway_curl_command(config, command), command)
+        legacy = ["curl", "--resolve", "other.example:443:192.0.2.1", "https://other.example/"]
+        self.assertEqual(gate.gateway_curl_command(config, legacy), ["curl", "https://other.example/"])
 
     def test_etcd_image_uses_ready_cached_digest(self):
         image = "registry.k8s.io/etcd@sha256:" + "a" * 64
